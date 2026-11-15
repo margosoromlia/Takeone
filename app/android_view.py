@@ -1106,7 +1106,8 @@ class RecordGroup:
             return
         self.tmp = tempfile.mkdtemp(prefix="takeone_rec_", dir=self.tmp_root)
         rec_members = self.alive()
-        self.rec_extras = [x for x in self.extras if x.ready()]
+        # iPhone по Wi-Fi берём, пока работает приёмник (getattr — для устройств без joinable)
+        self.rec_extras = [x for x in self.extras if getattr(x, "joinable", x.ready)()]
         self.multi_rec = len(rec_members) + len(self.rec_extras) > 1
         self.timeline = Timeline() if self.multi_rec else None
         for i, w in enumerate(rec_members):
@@ -1231,6 +1232,8 @@ class RecordGroup:
                     self.save_card(info)
             anchor.after(0, upd)
 
+        skipped = []  # iPhone/iPad, которые не попали в видео, — с причиной
+
         def work():
             err = None
             try:
@@ -1245,8 +1248,11 @@ class RecordGroup:
                         x.ext_error = str(e)
                     if r:
                         allf.append(r)
+                    if x.ext_error:
+                        skipped.append(f"{x.label}: {x.ext_error.splitlines()[0][:220]}")
                 if not allf:
-                    raise RuntimeError("не получилось забрать видео с устройств")
+                    raise RuntimeError("не получилось забрать видео с устройств" +
+                                       ("".join("\n• " + t for t in skipped)))
                 if len(allf) > 1:
                     save_combined(self.ffmpeg, [p for p, _ in allf], [s for _, s in allf], dest,
                                   duration, limit, progress, tmp)
@@ -1266,7 +1272,12 @@ class RecordGroup:
             else:
                 mb = os.path.getsize(dest) / 1_000_000
                 remember_video(dest)
-                self._done(f"Сохранено: {os.path.basename(dest)} · {mb:.1f} МБ", folder=os.path.dirname(dest))
+                self._done(f"Сохранено: {os.path.basename(dest)} · {mb:.1f} МБ" +
+                           (f" · без {len(skipped)} {plural(len(skipped), 'устройства', 'устройств', 'устройств')}"
+                            if skipped else ""), folder=os.path.dirname(dest))
+                if skipped:
+                    messagebox.showwarning(self.app_name, "Видео сохранено, но не со всех устройств:\n\n" +
+                                           "\n\n".join(skipped), parent=anchor)
             if then:
                 then()
 
@@ -1330,6 +1341,7 @@ class DeviceWindow(tk.Toplevel):
 
         self._build()
         self._bind_input()
+        self.bind("<Map>", self._on_map, add="+")
         self.video_retries = 0
         self.audio_none = None
         self.input_warned = False
@@ -2079,6 +2091,27 @@ class DeviceWindow(tk.Toplevel):
         self._mirror("savecard")
 
     # --- закрытие
+    def bring_front(self):
+        """Показать окно поверх остальных; свёрнутое — развернуть."""
+        try:
+            if self.state() in ("iconic", "withdrawn"):
+                self.deiconify()
+            self.lift()
+            self.focus_force()
+        except tk.TclError:
+            pass
+
+    def _on_map(self, e):
+        # окно вернули из Dock — на Mac слой чёткого видео надо поставить на место заново
+        if e.widget is self and self.native is not None:
+            self.after(60, self._native_replace)
+
+    def _native_replace(self):
+        try:
+            self.native.place()
+        except Exception:  # noqa
+            pass
+
     def close(self):
         if self._closing or self.group.state == "saving":
             return

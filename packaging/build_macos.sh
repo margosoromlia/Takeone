@@ -41,10 +41,11 @@ cp "$("$PY" -c 'import imageio_ffmpeg; print(imageio_ffmpeg.get_ffmpeg_exe())')"
 chmod +x "$BIN/ffmpeg/ffmpeg" "$BIN/scrcpy/scrcpy" "$BIN/scrcpy/adb"
 
 echo "== iOS-хелпер (запись iPhone по USB)"
-swiftc -O "$ROOT/app/ios_capture.swift" -o "$BIN/ios_capture"
+# имя файла видно в Dock у окна iPhone — поэтому «Takeone iPhone», а не ios_capture
+swiftc -O "$ROOT/app/ios_capture.swift" -o "$BIN/Takeone iPhone"
 
 # Каждый исполняемый файл должен быть подписан (хотя бы ad-hoc), иначе macOS его не запустит
-for f in "$BIN/scrcpy/scrcpy" "$BIN/scrcpy/adb" "$BIN/ffmpeg/ffmpeg" "$BIN/ios_capture"; do
+for f in "$BIN/scrcpy/scrcpy" "$BIN/scrcpy/adb" "$BIN/ffmpeg/ffmpeg" "$BIN/Takeone iPhone"; do
   xattr -c "$f" 2>/dev/null || true
   codesign --force --sign - "$f"
 done
@@ -57,7 +58,7 @@ echo "== PyInstaller"
   --icon "$BUILD/icon.icns" --osx-bundle-identifier app.takeone \
   --distpath "$BUILD/dist" --workpath "$BUILD/work" --specpath "$BUILD" \
   --add-data "$BIN:bin" \
-  --paths "$ROOT/app" --hidden-import android_view --hidden-import ui_kit --hidden-import editor --hidden-import save_dialog --collect-submodules av \
+  --paths "$ROOT/app" --hidden-import android_view --hidden-import ui_kit --hidden-import editor --hidden-import save_dialog --hidden-import app_icon --collect-submodules av \
   --hidden-import mac_video --hidden-import objc --hidden-import AppKit --hidden-import Foundation \
   --hidden-import Quartz \
   "$ROOT/app/takeone.py"

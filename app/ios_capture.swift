@@ -6,6 +6,8 @@
 //   ios_capture --device <uniqueID> -> окно трансляции; команды в stdin:
 //        start <путь.mov> | pause | resume | stop | quit
 //   Ответы в stdout: ready | started | paused | resumed | stopped | error <текст>
+//   show — показать окно (развернуть, если свёрнуто), ответа нет.
+//   Сам по себе пишет close_request, когда нажали красную кнопку окна (решает Takeone).
 
 import AppKit
 import AVFoundation
@@ -68,7 +70,7 @@ func ensureCameraAccess() -> Bool {
     }
 }
 
-final class Recorder: NSObject, AVCaptureFileOutputRecordingDelegate {
+final class Recorder: NSObject, AVCaptureFileOutputRecordingDelegate, NSWindowDelegate {
     let session = AVCaptureSession()
     let output = AVCaptureMovieFileOutput()
     var window: NSWindow!
@@ -86,10 +88,11 @@ final class Recorder: NSObject, AVCaptureFileOutputRecordingDelegate {
         preview.backgroundColor = NSColor.black.cgColor
 
         window = NSWindow(contentRect: NSRect(x: 200, y: 120, width: 420, height: 860),
-                          styleMask: [.titled, .resizable, .miniaturizable],
+                          styleMask: [.titled, .closable, .resizable, .miniaturizable],
                           backing: .buffered, defer: false)
         window.title = "Takeone — \(device.localizedName)"
         window.isReleasedWhenClosed = false
+        window.delegate = self
         let view = NSView(frame: window.contentView!.bounds)
         view.layer = preview
         view.wantsLayer = true
@@ -98,6 +101,12 @@ final class Recorder: NSObject, AVCaptureFileOutputRecordingDelegate {
         NSApp.activate(ignoringOtherApps: true)
 
         session.startRunning()
+    }
+
+    // Красная кнопка: окно не закрываем сами — Takeone остановит запись (если идёт) и завершит хелпер.
+    func windowShouldClose(_ sender: NSWindow) -> Bool {
+        reply("close_request")
+        return false
     }
 
     func handle(_ line: String) {
@@ -116,6 +125,10 @@ final class Recorder: NSObject, AVCaptureFileOutputRecordingDelegate {
             reply("resumed")
         case "stop":
             if output.isRecording { output.stopRecording() } else { reply("stopped") }
+        case "show":  // вернуть свёрнутое окно (без ответа)
+            if window.isMiniaturized { window.deminiaturize(nil) }
+            window.makeKeyAndOrderFront(nil)
+            NSApp.activate(ignoringOtherApps: true)
         case "quit":
             if output.isRecording { output.stopRecording() }
             session.stopRunning()
@@ -169,6 +182,11 @@ guard ensureCameraAccess() else {
 
 let app = NSApplication.shared
 app.setActivationPolicy(.regular)
+// Иконка Takeone со значком кабеля вместо безымянного «exec» в Dock (путь передаёт Takeone)
+if let iconPath = ProcessInfo.processInfo.environment["TAKEONE_ICON"],
+   let icon = NSImage(contentsOfFile: iconPath) {
+    app.applicationIconImage = icon
+}
 
 let recorder: Recorder
 do {
@@ -178,6 +196,18 @@ do {
     exit(1)
 }
 reply("ready")
+
+// Клик по иконке в Dock — вернуть свёрнутое окно
+final class AppDelegate: NSObject, NSApplicationDelegate {
+    let rec: Recorder
+    init(_ rec: Recorder) { self.rec = rec }
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        rec.handle("show")
+        return true
+    }
+}
+let appDelegate = AppDelegate(recorder)
+app.delegate = appDelegate
 
 DispatchQueue.global().async {
     while let line = readLine() {

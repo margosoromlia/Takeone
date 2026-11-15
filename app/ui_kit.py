@@ -445,13 +445,40 @@ class Tooltip:
         text = self.text_fn()
         if not text:
             return
-        self.win = tw = tk.Toplevel(self.w)
-        tw.wm_overrideredirect(True)
-        tk.Label(tw, text=text, bg=C["elev"], fg=C["text"], padx=10, pady=6, font=font(12),
-                 wraplength=320, justify="left").pack()
+        try:
+            if not self.w.winfo_viewable():
+                return
+        except tk.TclError:
+            return
+        self.win = tw = tk.Toplevel(self.w, bg=C["elev"])
+        tw.withdraw()
+        if sys.platform == "darwin":
+            # на Mac overrideredirect-окно обрезается до случайного размера — у системы есть стиль «подсказка»
+            try:
+                tw.tk.call("::tk::unsupported::MacWindowStyle", "style", tw._w, "help", "noActivates")
+            except tk.TclError:
+                tw.wm_overrideredirect(True)
+        else:
+            tw.wm_overrideredirect(True)
+        try:
+            tw.attributes("-topmost", True)
+        except tk.TclError:
+            pass
+        lbl = tk.Label(tw, text=text, bg=C["elev"], fg=C["text"], padx=10, pady=6, font=font(12),
+                       wraplength=300, justify="left", bd=0, highlightthickness=0)
+        lbl.pack()
         tw.update_idletasks()
-        x = self.w.winfo_rootx() + self.w.winfo_width() // 2 - tw.winfo_width() // 2
-        tw.wm_geometry(f"+{max(0, x)}+{self.w.winfo_rooty() + self.w.winfo_height() + 6}")
+        w, h = lbl.winfo_reqwidth(), lbl.winfo_reqheight()
+        top = self.w.winfo_toplevel()
+        tx, tw_, ty, th = top.winfo_rootx(), top.winfo_width(), top.winfo_rooty(), top.winfo_height()
+        x = self.w.winfo_rootx() + self.w.winfo_width() // 2 - w // 2
+        y = self.w.winfo_rooty() + self.w.winfo_height() + 6
+        if y + h > ty + th and self.w.winfo_rooty() - h - 6 >= ty:  # снизу за окном — над кнопкой
+            y = self.w.winfo_rooty() - h - 6
+        # не вылезать за края своего окна (у окна телефона кнопки у самого края)
+        x = max(tx + 4, min(x, tx + tw_ - w - 4)) if w + 8 <= tw_ else tx + (tw_ - w) // 2
+        tw.wm_geometry(f"{w}x{h}+{x}+{y}")
+        tw.deiconify()
 
 
 class _Canvas(tk.Canvas):
@@ -860,7 +887,9 @@ class DeviceRow(_Canvas):
         self.hover = False
         self.bind("<Enter>", lambda e: self._h(True))
         self.bind("<Leave>", lambda e: self._h(False))
-        self.bind("<ButtonRelease-1>", lambda e: self.enabled and self.command(self))
+        self.live = False  # устройство уже в окне: клик показывает окно, даже если строка неактивна
+        self.bind("<ButtonRelease-1>", lambda e: (self.enabled or self.live) and self.command(self))
+        Tooltip(self, lambda: "Нажмите, чтобы показать окно трансляции" if self.live else "")
         self.bind("<Configure>", lambda e: self._draw())
         self._draw()
 
