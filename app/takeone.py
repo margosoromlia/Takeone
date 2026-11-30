@@ -26,7 +26,7 @@ import ui_kit as ui
 from ui_kit import C
 
 APP = "Takeone"
-VERSION = "1.7.0"
+VERSION = "1.8.0"
 IS_WIN = os.name == "nt"
 IS_MAC = sys.platform == "darwin"
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -289,7 +289,8 @@ def ensure_ios_helper():
         return HELPER
     swiftc = tool("swiftc")
     cmd = [swiftc] if swiftc else ["xcrun", "swiftc"]
-    r = run([*cmd, "-O", SWIFT_SRC, "-o", HELPER], timeout=600)
+    import platform
+    r = run([*cmd, "-O", "-target", f"{platform.machine()}-apple-macos11.0", SWIFT_SRC, "-o", HELPER], timeout=600)
     if r.returncode:
         raise RuntimeError("Не удалось собрать iOS-хелпер (нужны Xcode Command Line Tools: "
                            "xcode-select --install).\n\n" + r.stderr[-1500:])
@@ -319,7 +320,8 @@ class IOSEngine:
         self.close_requested = False  # нажали красную кнопку окна трансляции
         self.ui_events = []           # кнопки записи в окне хелпера: "record" | "pause" | "stop"
         self.no_frames = False
-        self._state_sent = None
+        self._state_sent = self._mode_sent = None
+        self.win_frac, self.win_index = 0.84, 0  # размер окна (доля высоты экрана) и какое оно по счёту
         self._wlock = threading.Lock()
         safe = re.sub(r"[^A-Za-z0-9]", "", uid)[-12:] or "dev"
         self.log = os.path.join(LOG_DIR, f"ios_helper_{safe}.log")  # у каждого iPhone/iPad свой лог
@@ -331,6 +333,8 @@ class IOSEngine:
         icon = badge_icon("usb")
         if icon:
             env["TAKEONE_ICON"] = icon
+        env["TAKEONE_WIN_FRAC"] = f"{self.win_frac:.2f}"
+        env["TAKEONE_WIN_INDEX"] = str(self.win_index)
         self.p = subprocess.Popen([helper, "--device", self.uid], stdin=PIPE, stdout=PIPE,
                                   stderr=self._logf, text=True, bufsize=1, env=env)
         threading.Thread(target=self._reader, daemon=True).start()
@@ -342,7 +346,9 @@ class IOSEngine:
             if line == "close_request":
                 self.close_requested = True
                 continue
-            if line.startswith("ui "):  # нажали кнопку записи в окне iPhone
+            if line.startswith("ui "):  # нажали кнопку записи (или переключатель «Все ×N») в окне iPhone
+                if line[3:] == "together":
+                    self._mode_sent = None  # переключатель уже щёлкнул сам — прислать ему настоящее положение
                 self.ui_events.append(line[3:])
                 continue
             if line in ("noframes", "frames"):  # картинки с iPhone нет / снова есть
@@ -389,6 +395,18 @@ class IOSEngine:
             if self.p is not None and self.p.poll() is None:
                 self._write(st)
                 self._state_sent = st
+        except (OSError, ValueError):
+            pass
+
+    def send_mode(self, n, together, can):
+        """Переключатель «Все ×N» в окне хелпера: сколько открыто, вместе ли, можно ли переключить."""
+        st = f"mode {n} {1 if together else 0} {1 if can else 0}"
+        if st == self._mode_sent:
+            return
+        try:
+            if self.p is not None and self.p.poll() is None:
+                self._write(st)
+                self._mode_sent = st
         except (OSError, ValueError):
             pass
 
@@ -1115,7 +1133,7 @@ class ExtPanel(tk.Toplevel):
         self.b_stop.pack(side="left", padx=(4, 0))
         self.b_close = ui.IconButton(box, "close", self._close, "Закрыть трансляцию", bg=bar)
         self.b_close.pack(side="right", padx=(10, 0))
-        self.b_mode = ui.IconButton(box, "phones", self._mode_click, "", bg=bar)  # все вместе / только этот
+        self.sw_mode = ui.ModeSwitch(box, self._mode_click, bg=bar)  # «Все ×N»: все вместе / только этот
         self.b_replay = None
         if x.kind == "airplay":  # «последние N секунд» (UxPlay и так пишет весь сеанс)
             self.b_replay = ui.IconButton(box, "history", self._replay, "", bg=bar)
@@ -1178,7 +1196,7 @@ class ExtPanel(tk.Toplevel):
         max_vw = int(aw * 0.96 / n) - 14
         k = min(max_vh / vh, max_vw / vw)
         iw, ih = max(2, int(vw * k)), max(2, int(vh * k))
-        cw = max(iw, 360)  # уже нельзя: не влезут кнопки
+        cw = max(iw, 430)  # уже нельзя: не влезут кнопки и переключатель «Все ×N»
         self.cv.configure(width=cw, height=ih)
         self.cv.coords(self.img_item, cw / 2, ih / 2)
         self.cv.coords(self.msg_item, cw / 2, ih / 2)
@@ -1278,9 +1296,11 @@ class ExtPanel(tk.Toplevel):
         self.app.close_ext(self.x.id, parent=self)
 
     def _mode_click(self):
-        if not self.app._rec_active():
+        if self.app._rec_active():
+            self.app.status.set("Переключить «Все вместе» можно после остановки записи")
+        else:
             self.app.toggle_together()
-            self.update_state()
+        self.update_state()
 
     def _key(self, e):
         letter = ui.shortcut(e)
@@ -1317,15 +1337,12 @@ class ExtPanel(tk.Toplevel):
         self.b_close.set(enabled=not self.app._rec_active())
         n, together, rec = self.app.mode_state()
         if n < 2:
-            if self.b_mode.winfo_ismapped():
-                self.b_mode.pack_forget()
+            if self.sw_mode.winfo_ismapped():
+                self.sw_mode.pack_forget()
         else:
-            if not self.b_mode.winfo_ismapped():
-                self.b_mode.pack(side="right", padx=(6, 0), after=self.b_close)
-            tip = (f"Сейчас: все {n} — в одно видео. Нажмите, чтобы записывать только этот iPhone" if together else
-                   f"Сейчас: только этот iPhone. Нажмите, чтобы записывать все {n} в одно видео")
-            self.b_mode.set("phones" if together else "phone", not rec,
-                            tip + (" (после остановки записи)" if rec else ""), tone="raised" if together else "")
+            if not self.sw_mode.winfo_ismapped():
+                self.sw_mode.pack(side="right", padx=(6, 4), after=self.b_close)
+            self.sw_mode.set(n, together, not rec, "iPhone")
         label = self.x.label if self.x.kind == "ios" or self.x.ready() else f"Ждёт iPhone · «{self.x.engine.name}»"
         if self.name.cget("text") != label:
             self.name.configure(text=label)
@@ -1335,20 +1352,22 @@ class ExtPanel(tk.Toplevel):
             sec = self.app.replay_sec.get()
             self.b_replay.set(enabled=True, tip=f"Сохранить последние {sec} с — даже если запись не включали  "
                                                 "(Ctrl+L)")
-        if self.embedded:  # то же — кнопкам в окне iPhone
+        if self.embedded:  # то же — значкам записи и переключателю «Все ×N» в окне iPhone
+            k = len(self.app._open_ids()) if self._together() else 1
             if s == "recording":
-                title, en = f"● {ui.fmt_hms(t)}", True
+                title, en = ui.fmt_hms(t) + (f" · все {k}" if k > 1 else ""), False
             elif s == "paused":
-                title, en = f"❚❚ {ui.fmt_hms(t)}", True
+                title, en = f"Пауза · {ui.fmt_hms(t)}", True
             elif s == "saving":
                 title, en = "Сохранение…", False
             else:
-                n = len(self.app._open_ids()) if self._together() else 1
-                title = f"● Запись ×{n}" if n > 1 else "● Запись"
-                en = (any(k.ready() for k in self.app._controllers()) if self._together() else self.x.ready())
+                title = f"Запись · все {k}" if k > 1 else "Запись"
+                en = (any(c.ready() for c in self.app._controllers()) if self._together() else self.x.ready())
             self.x.engine.send_state(s, en, title)
+            self.x.engine.send_mode(n, together, not rec)
             for ev in self.x.engine.pop_ui():  # нажатия кнопок в окне iPhone
-                {"record": self._pill, "pause": self._pause, "stop": self._stop}.get(ev, lambda: None)()
+                {"record": self._pill, "pause": self._pause, "stop": self._stop,
+                 "together": self._mode_click}.get(ev, lambda: None)()
 
     def follow(self):
         if self.embedded or self.video:
@@ -2012,6 +2031,11 @@ class App:
             return
         android = [d for d in chosen if d["kind"] == "android"]
         ext = [ExtDevice(self, d) for d in chosen if d["kind"] != "android"]
+        k = sum(1 for x in self.ext.values() if x.kind == "ios")
+        for x in ext:  # окна iPhone/iPad: размер как у окон Android и не друг на друге
+            if x.kind == "ios":
+                x.engine.win_frac, x.engine.win_index = WIN_SIZES.get(self.win_size.get(), 1.0), k
+                k += 1
         links = []
         if android:
             try:
@@ -2192,7 +2216,7 @@ class App:
         for c in list(self._controllers()):
             if c.state in ("recording", "paused"):
                 if hasattr(c, "members"):
-                    c.stop(parent=c.members[0] if c.members else self.root)
+                    c.stop(parent=self.root)  # нажали в главном окне — там и спросить (окна трансляций могут быть свёрнуты)
                 else:
                     c.stop(parent=self.root)
         self.update_buttons()
@@ -2238,7 +2262,25 @@ class App:
             return "● Запись, пауза и стоп — здесь, сразу для всех устройств. Звук и скриншот — в окне Android."
         return "Отметьте устройства и нажмите «Открыть трансляцию», потом «● Запись»."
 
+    def _update_dock_icon(self):
+        """Пока открыты трансляции Android, у иконки Takeone в Dock — зелёный значок Android. Окна Android —
+        часть самой Takeone, своей иконки в Dock у них быть не может; клик по этой возвращает свёрнутые трансляции."""
+        if not IS_MAC:
+            return
+        want = "android" if self.android_wins else None
+        if want == getattr(self, "_dock_badge", None):
+            return
+        self._dock_badge = want
+        try:
+            from AppKit import NSApplication, NSImage
+            path = badge_icon("android") if want else None
+            img = NSImage.alloc().initWithContentsOfFile_(path) if path else None
+            NSApplication.sharedApplication().setApplicationIconImage_(img)  # None — обычная иконка
+        except Exception:  # noqa — без значка тоже работает
+            pass
+
     def update_buttons(self):
+        self._update_dock_icon()
         b = self.busy
         plat = self.platform.get()
         live = self._open_ids()

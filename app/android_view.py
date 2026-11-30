@@ -1030,7 +1030,7 @@ def fit_file(ffmpeg, src, dest, limit_mb, progress, tmpdir):
     encode(ffmpeg, ["-i", src], vf, dest, dur, limit_mb, has_audio, progress, tmpdir)
 
 
-def export_cut(ffmpeg, src, dest, segments, limit_mb, progress, tmpdir):
+def export_cut(ffmpeg, src, dest, segments, limit_mb, progress, tmpdir, speed=1.0):
     """Монтаж: склеить куски [(начало, конец), …] исходного видео в один файл.
     Каждый кусок читается с точной перемоткой (-ss перед -i при перекодировании — с точностью до кадра),
     затем concat; если задан лимит — сжатие под него, как при обычном сохранении."""
@@ -1039,7 +1039,7 @@ def export_cut(ffmpeg, src, dest, segments, limit_mb, progress, tmpdir):
     segments = [(a, b) for a, b in segments if b - a > 0.02]
     if not segments:
         raise RuntimeError("Нечего сохранять: всё видео вырезано.")
-    total = sum(b - a for a, b in segments)
+    total = sum(b - a for a, b in segments) / speed  # длительность итога с учётом скорости
     ins = []
     for a, b in segments:
         ins += ["-ss", f"{a:.3f}", "-t", f"{b - a:.3f}", "-i", src]
@@ -1054,9 +1054,16 @@ def export_cut(ffmpeg, src, dest, segments, limit_mb, progress, tmpdir):
             chain.append((f"scale=-2:{target}" if h >= w else f"scale={target}:-2") + ":flags=bicubic")
     k = len(segments)
     inputs = "".join(f"[{i}:v]" + (f"[{i}:a]" if has_audio else "") for i in range(k))
-    graph = f"{inputs}concat=n={k}:v=1:a={1 if has_audio else 0}[vc]" + ("[a]" if has_audio else "")
+    sp = abs(speed - 1.0) > 0.01
+    graph = f"{inputs}concat=n={k}:v=1:a={1 if has_audio else 0}[vc]" + (("[ac]" if sp else "[a]") if has_audio else "")
+    if sp:  # скорость 1,5× / 2×: видео быстрее, звук тоже (без «бурундука» — atempo сохраняет высоту голоса)
+        chain.insert(0, f"setpts=PTS/{speed:g}")
+        if has_audio:
+            graph += f";[ac]atempo={speed:g}[a]"
     graph += f";[vc]{','.join(chain) or 'null'}[v]"
     filt = ["-filter_complex", graph, "-map", "[v]"] + (["-map", "[a]"] if has_audio else [])
+    if sp:
+        filt += ["-fpsmax", "60"]  # на 2× у записи 60 к/с было бы 120 — лишнее
     encode(ffmpeg, ins, filt, dest, total, limit_mb, has_audio, progress, tmpdir)
 
 
@@ -1100,12 +1107,18 @@ def save_clip(ffmpeg, src, dest, head, duration, limit_mb, progress, tmpdir):
 
 
 # --- оформление (общий набор виджетов «Студийный графит») ---------------------------------
-from ui_kit import (C, IconButton, RecPill, Button, box, paint, font, measure, icon_shapes, shortcut,  # noqa: E402
+from ui_kit import (C, IconButton, RecPill, Button, ModeSwitch, box, paint, font, measure, icon_shapes, shortcut,  # noqa: E402
                     fmt_hms, plural)
 
 TOP_H, BOT_H = 44, 38  # тоньше панели — больше места под экран телефона
-MIN_W = 336  # уже нельзя: не влезут кнопки верхней панели
+MIN_W = 376  # уже нельзя: не влезут кнопки верхней панели (с переключателем «Все ×N»)
 TITLE_H = 28 if IS_MAC else 32  # заголовок окна, который рисует система
+
+
+def _shown(w):
+    """Окно для сообщения: свёрнутое окно трансляции не годится — сообщение спряталось бы за всеми окнами."""
+    import save_dialog
+    return save_dialog.visible_parent(w)
 
 
 def work_area(widget):
@@ -1459,6 +1472,7 @@ class RecordGroup:
                         x.ext_error = str(e)
                     if r:
                         allf.append((r[0], r[1], getattr(x, "join_offset", 0.0) or 0.0))
+                        x.ext_error = None  # файл есть — давняя ошибка (например, медленный старт) не важна
                     if x.ext_error:
                         skipped.append(f"{x.label}: {x.ext_error.splitlines()[0][:220]}")
                 if not allf:
@@ -1478,7 +1492,7 @@ class RecordGroup:
 
         def finish(err):
             if err:
-                messagebox.showerror(self.app_name, "Не удалось сохранить видео:\n" + err, parent=anchor)
+                messagebox.showerror(self.app_name, "Не удалось сохранить видео:\n" + err, parent=_shown(anchor))
                 self._done("Ошибка сохранения")
             else:
                 mb = os.path.getsize(dest) / 1_000_000
@@ -1488,7 +1502,7 @@ class RecordGroup:
                             if skipped else ""), folder=os.path.dirname(dest))
                 if skipped:
                     messagebox.showwarning(self.app_name, "Видео сохранено, но не со всех устройств:\n\n" +
-                                           "\n\n".join(skipped), parent=anchor)
+                                           "\n\n".join(skipped), parent=_shown(anchor))
             if then:
                 then()
 
@@ -1502,7 +1516,7 @@ class RecordGroup:
             self.toast("Ещё сохраняю прошлый кусок — подождите немного")
             return
         if not self.ffmpeg:
-            messagebox.showerror(self.app_name, "Не найден ffmpeg — сохранить не получится.", parent=parent)
+            messagebox.showerror(self.app_name, "Не найден ffmpeg — сохранить не получится.", parent=_shown(parent))
             return
         t_press, wall = time.monotonic(), time.time()
         wins = [w for w in self.alive() if getattr(w, "replay", None) is not None and w.dev_size]
@@ -1580,7 +1594,7 @@ class RecordGroup:
             self._replay_busy = False
             if err:
                 self.toast("Не получилось сохранить последние секунды")
-                messagebox.showerror(self.app_name, "Не удалось сохранить последние секунды:\n" + err, parent=parent)
+                messagebox.showerror(self.app_name, "Не удалось сохранить последние секунды:\n" + err, parent=_shown(parent))
                 return
             mb = os.path.getsize(dest) / 1_000_000
             remember_video(dest)
@@ -1590,7 +1604,7 @@ class RecordGroup:
                 self.on_done(msg, os.path.dirname(dest))
             if skipped:
                 messagebox.showwarning(self.app_name, "Сохранено, но не со всех устройств:\n\n" + "\n\n".join(skipped),
-                                       parent=parent)
+                                       parent=_shown(parent))
 
         threading.Thread(target=work, daemon=True).start()
 
@@ -1685,7 +1699,7 @@ class DeviceWindow(tk.Toplevel):
         self.b_sound.pack(side="right")
         self.b_shot.pack(side="right", padx=(0, 2))
         # «все вместе / только этот» — видна, когда открыто больше одного устройства (см. mode_hook)
-        self.b_mode = IconButton(right, "phones", self._mode_click, "", bg=bar)
+        self.sw_mode = ModeSwitch(right, self._mode_click, bg=bar)
         self.mode_hook = None  # (состояние() -> (сколько открыто, вместе?, идёт запись?), переключить())
 
         bottom = tk.Frame(self, bg=bar, height=BOT_H)
@@ -1786,33 +1800,29 @@ class DeviceWindow(tk.Toplevel):
         return max(c.winfo_width(), int(c.cget("width"))), max(c.winfo_height(), int(c.cget("height")))
 
     def _mode_click(self):
+        """Переключатель «Все ×N»: то же, что «Общая запись телефонов» в главном окне."""
         if self.mode_hook is None:
             return
         n, together, rec = self.mode_hook[0]()
         if rec:
             self._toast("Переключить можно после остановки записи")
-            return
-        self.mode_hook[1]()
-        n, together, _ = self.mode_hook[0]()
-        self._toast(f"Запись всех {n} устройств — в одно видео" if together else
-                    "Теперь «● Запись» в этом окне пишет только этот телефон")
+        else:
+            self.mode_hook[1]()
+            n, together, _ = self.mode_hook[0]()
+            self._toast(f"«Запись» пишет все {n} устройства — в одно видео" if together else
+                        "«Запись» в этом окне пишет только этот телефон")
+        self._update_mode()
 
     def _update_mode(self):
         hook = self.mode_hook
         n, together, rec = hook[0]() if hook else (1, False, False)
         if n < 2:
-            if self.b_mode.winfo_ismapped():
-                self.b_mode.pack_forget()
+            if self.sw_mode.winfo_ismapped():
+                self.sw_mode.pack_forget()
             return
-        if not self.b_mode.winfo_ismapped():
-            self.b_mode.pack(side="right", padx=(0, 2), after=self.b_shot)
-        if together:
-            tip = f"Сейчас: все {n} — в одно видео. Нажмите, чтобы записывать только этот телефон"
-        else:
-            tip = f"Сейчас: только этот телефон. Нажмите, чтобы записывать все {n} в одно видео"
-        if rec:
-            tip += " (после остановки записи)"
-        self.b_mode.set("phones" if together else "phone", not rec, tip, tone="raised" if together else "")
+        if not self.sw_mode.winfo_ismapped():
+            self.sw_mode.pack(side="right", padx=(0, 10), after=self.b_shot)
+        self.sw_mode.set(n, together, not rec)
 
     def _rec_click(self):
         if self.group.state == "idle":

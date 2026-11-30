@@ -5,6 +5,7 @@
 import os
 import shutil
 import tempfile
+import collections
 import threading
 import time
 import tkinter as tk
@@ -115,6 +116,7 @@ class Reader:
 
 class Preview:
     """Поток, который достаёт кадры: по запросу (перемотка) или подряд (просмотр без звука)."""
+    AHEAD = 16  # сколько кадров готовить заранее при просмотре (~¼ с: хватает и на перескок через вырезанное)
 
     def __init__(self, path, size):
         self.reader = Reader(path)
@@ -134,10 +136,10 @@ class Preview:
             self.req, self.play = (t, exact), None
             self.cv.notify()
 
-    def start_play(self, t, cuts, end):
+    def start_play(self, t, cuts, end, speed=1.0):
         with self.cv:
             self.req = None
-            self.play = {"t": t, "cuts": list(cuts), "end": end, "new": True}
+            self.play = {"t": t, "cuts": list(cuts), "end": end, "new": True, "speed": float(speed) or 1.0}
             self.cv.notify()
 
     def stop_play(self):
@@ -157,13 +159,26 @@ class Preview:
         with self.cv:
             return self.out
 
+    def _scaled(self, f):
+        """Кадр сразу в размере окна просмотра: уменьшать при переводе в картинку намного быстрее,
+        чем делать картинку во весь экран телефона и потом сжимать (из-за этого просмотр дёргался)."""
+        tw, th = self.size
+        k = min(tw / max(1, f.width), th / max(1, f.height), 1.0)
+        return f.to_image(width=max(2, int(f.width * k)) & ~1, height=max(2, int(f.height * k)) & ~1)
+
     def _emit(self, t, f):
-        img = f.to_image()
-        img.thumbnail(self.size)
+        self._emit_img(t, self._scaled(f))
+
+    def _emit_img(self, t, img):
         with self.cv:
             self.seq += 1
             self.out = (self.seq, t, img)
             self.pos = t
+
+    @staticmethod
+    def _o(t, cuts):
+        """Время в итоговом видео (без вырезанных кусков) — по нему считается темп просмотра."""
+        return t - sum(min(b, t) - a for a, b in cuts if a < t)
 
     def _loop(self):
         r = self.reader
@@ -175,6 +190,8 @@ class Preview:
                     break
                 req, play = self.req, self.play
                 self.req = None
+            if req or play["new"]:
+                self._join_jump()  # файл читает только один поток за раз: прежний перескок дождаться
             try:
                 if req:
                     self.busy = True
@@ -189,42 +206,93 @@ class Preview:
                     if not res:
                         self._end_play(play)
                         continue
-                    play["wall0"], play["t0"] = time.monotonic(), res[0]
+                    play["wall0"], play["o0"] = time.monotonic(), self._o(res[0], play["cuts"])
+                    play["buf"], play["eof"] = collections.deque(), False
                     self._emit(*res)
                     continue
-                res = r.next()
-                if res is None or res[0] >= play["end"]:
-                    self._end_play(play)
-                    continue
-                ft, f = res
-                cut = next((c for c in play["cuts"] if c[0] <= ft < c[1]), None)
-                if cut:  # при просмотре вырезанные куски пропускаются — видно, как будет в итоге
-                    if cut[1] >= play["end"]:
+                buf, cuts, speed = play["buf"], play["cuts"], play["speed"]
+                jump = self._jump
+                if jump and jump["done"]:  # перескок через вырезанное готов
+                    self._join_jump()
+                    self._take(play, jump["res"])
+                    jump = None
+                # запас кадров вперёд: тяжёлые опорные кадры (раз в ~2 с) больше не дают рывка
+                if not jump and not play["eof"] and len(buf) < self.AHEAD:
+                    res = r.next()
+                    cut = res and next((c for c in cuts if c[0] <= res[0] < c[1]), None)
+                    if cut and cut[1] < play["end"]:
+                        # вырезанный кусок пропускаем — видно, как будет в итоге; перемотка идёт
+                        # в отдельном потоке, а уже готовые кадры тем временем показываются без паузы
+                        jump = self._start_jump(cut[1])
+                    else:
+                        self._take(play, None if cut else res)
+                filling = not jump and not play["eof"] and len(buf) < self.AHEAD
+                if not buf:
+                    if play["eof"] and not jump:
                         self._end_play(play)
-                        continue
-                    res = r.frame_at(cut[1], True)
-                    if not res:
-                        self._end_play(play)
-                        continue
-                    play["wall0"], play["t0"] = time.monotonic(), res[0]
-                    self._emit(*res)
+                    elif jump:
+                        with self.cv:
+                            if not jump["done"]:
+                                self.cv.wait(0.05)
                     continue
-                due = play["wall0"] + (ft - play["t0"])
+                ft, img = buf[0]
+                due = play["wall0"] + (self._o(ft, cuts) - play["o0"]) / speed
                 now = time.monotonic()
                 if due > now:
+                    if filling:
+                        continue  # пока ждём — готовим следующие кадры
                     with self.cv:
-                        self.cv.wait(due - now)
-                        if self.play is not play:
-                            continue
-                elif now - due > 0.12:  # не успеваем — кадр пропускаем
-                    with self.cv:
+                        if not (jump and jump["done"]):
+                            self.cv.wait(due - now)
+                    if self.play is not play or time.monotonic() < due:
+                        continue  # остановили — или проснулись раньше: перемотка закончилась
+                buf.popleft()
+                if buf and play["wall0"] + (self._o(buf[0][0], cuts) - play["o0"]) / speed <= time.monotonic():
+                    with self.cv:  # не успеваем (например, на 2×) — этот кадр пропускаем
                         self.pos = ft
                     continue
-                self._emit(ft, f)
+                self._emit_img(ft, img)
             except Exception:  # noqa — битый кусок файла: просто остановиться
                 self.busy = False
+                self._join_jump()
                 self._end_play(play)
+        self._join_jump()
         r.close()
+
+    _jump = None
+
+    def _take(self, play, res):
+        """Следующий кадр просмотра — в запас (или конец просмотра)."""
+        if res is None or res[0] >= play["end"]:
+            play["eof"] = True
+            return
+        # на 1,5×/2× больше 60 кадров в секунду экран не покажет — лишние не готовим
+        speed = play["speed"]
+        slot = int(self._o(res[0], play["cuts"]) * 60 / speed)
+        if speed <= 1.0 or slot != play.get("slot"):
+            play["slot"] = slot
+            play["buf"].append((res[0], self._scaled(res[1])))
+
+    def _start_jump(self, t):
+        job = {"done": False, "res": None}
+
+        def work():
+            try:
+                job["res"] = self.reader.frame_at(t, True)
+            except Exception:  # noqa
+                job["res"] = None
+            with self.cv:
+                job["done"] = True
+                self.cv.notify_all()
+        job["thread"] = threading.Thread(target=work, daemon=True)
+        self._jump = job
+        job["thread"].start()
+        return job
+
+    def _join_jump(self):
+        job, self._jump = self._jump, None
+        if job:
+            job["thread"].join()
 
     def _end_play(self, play):
         with self.cv:
@@ -387,7 +455,10 @@ class Timeline(tk.Canvas):
                      clear=False)
             return
         self._ruler(x0, x1)
-        img = ImageTk.PhotoImage(self._strip_image(int(x1 - x0), th), master=self)
+        strip = self._strip_image(int(x1 - x0), th)
+        if getattr(self, "_strip_src", None) is not strip:  # полосу кадров не пересоздавать на каждом кадре
+            self._strip_src, self._strip_photo = strip, ImageTk.PhotoImage(strip, master=self)
+        img = self._strip_photo
         self._imgs.append(img)
         self.create_image(x0, self.TY0, anchor="nw", image=img)
         # выделенный кусок — жёлтая рамка
@@ -556,6 +627,12 @@ class EditorPanel(tk.Frame):
         self.b_fnext.pack(side="left")
         self.time_lbl = ui.label(row, "00:00.00 / 00:00.00", 13, C["text2"], mono=True)
         self.time_lbl.pack(side="left", padx=(8, 0))
+        # скорость: и для просмотра, и для сохранения
+        self.speed = tk.StringVar(value="1")
+        self.seg_speed = ui.Segmented(row, [("1", "1×"), ("1.5", "1,5×"), ("2", "2×")], self.speed,
+                                      self._speed_changed, height=28, radius=7, size=12)
+        self.seg_speed.configure(width=132)
+        self.seg_speed.pack(side="left", padx=(10, 0))
         self.b_zin = ui.IconButton(row, "plus", lambda: self.tl.set_zoom(self.tl.zoom * 2),
                                    "Крупнее шкала  (+, Cmd/Ctrl + колесо)", bg=bg)
         self.b_zin.pack(side="right")
@@ -786,7 +863,8 @@ class EditorPanel(tk.Frame):
         self.changed()
 
     def edited(self):
-        return bool(self.cuts) or bool(self.splits) or self.tin > 0.05 or (self.dur and self.tout < self.dur - 0.05)
+        return (bool(self.cuts) or bool(self.splits) or self.tin > 0.05 or (self.dur and self.tout < self.dur - 0.05)
+                or self.speed_k() != 1.0)
 
     def close_video(self, ask=True):
         """Убрать видео из монтажа (крестик или после сохранения)."""
@@ -817,6 +895,18 @@ class EditorPanel(tk.Frame):
         self.pos = min(max(t, 0.0), self.dur)
         self.prev.request(self.pos, exact)
 
+    def speed_k(self):
+        try:
+            return float(self.speed.get())
+        except (ValueError, tk.TclError):
+            return 1.0
+
+    def _speed_changed(self):
+        """Скорость поменяли во время просмотра — продолжить с новой скоростью."""
+        if self.prev and self.prev.playing:
+            self.prev.start_play(self.pos, merge(self.cuts), self.tout, self.speed_k())
+        self.changed()
+
     def toggle_play(self):
         if not self.prev or self.saving:
             return
@@ -826,7 +916,7 @@ class EditorPanel(tk.Frame):
         start = self.pos
         if start < self.tin or start >= self.tout - 0.05:
             start = self.tin
-        self.prev.start_play(start, merge(self.cuts), self.tout)
+        self.prev.start_play(start, merge(self.cuts), self.tout, self.speed_k())
         self.changed()
 
     def stop_play(self):
@@ -1049,8 +1139,11 @@ class EditorPanel(tk.Frame):
         if loaded:
             tw = max(120, self.winfo_width() - self.b_open.winfo_width() - self.b_last.winfo_width() - 80)
             self.title.configure(text=ui.ellipsize(ui.font(15, "semibold"), os.path.basename(self.path), tw))
-            self.total_lbl.configure(text=fmt_t(total))
+            k = self.speed_k()
+            self.total_lbl.configure(text=fmt_t(total / k))
             parts = [f"из {fmt_t(self.dur)}"]
+            if k != 1.0:
+                parts.append(f"скорость {self.speed.get().replace('.', ',')}× (сохранится так же)")
             if self.tin > 0.05:
                 parts.append(f"начало обрезано на {fmt_t(self.tin)}")
             if self.tout < self.dur - 0.05:
@@ -1162,7 +1255,8 @@ class EditorPanel(tk.Frame):
         res, dest = save_dialog.ask(
             self, self.app.app_name, save_dialog.unique_name(folder, f"{base}_монтаж", ext), kind="edit",
             title="Сохранить видео", can_delete=False, folder=folder,
-            info=f"Длительность {fmt_t(sum(b - a for a, b in segs))} · "
+            info=f"Длительность {fmt_t(sum(b - a for a, b in segs) / self.speed_k())} · "
+                 + (f"скорость {self.speed.get().replace('.', ',')}× · " if self.speed_k() != 1.0 else "") +
                  f"{n} {ui.plural(n, 'кусок', 'куска', 'кусков')} из {os.path.basename(self.path)}")
         if res != "save":
             return
@@ -1176,6 +1270,7 @@ class EditorPanel(tk.Frame):
             messagebox.showerror(self.app.app_name, "Не найден ffmpeg. Переустановите Takeone.", parent=self)
             return
         limit = self.app.limit()
+        speed = self.speed_k()
         src = self.path
         self.saving = True
         self.status.configure(text="", cursor="")
@@ -1190,7 +1285,7 @@ class EditorPanel(tk.Frame):
             tmp = tempfile.mkdtemp(prefix="takeone_edit_")
             err = None
             try:
-                android_view.export_cut(ffmpeg, src, dest, segs, limit, progress, tmp)
+                android_view.export_cut(ffmpeg, src, dest, segs, limit, progress, tmp, speed=speed)
             except Exception as e:  # noqa
                 err = str(e).strip().splitlines()[-1][:300] if str(e).strip() else repr(e)
             finally:

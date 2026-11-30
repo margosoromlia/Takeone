@@ -68,7 +68,8 @@ fi
 
 echo "== iOS-хелпер (запись iPhone по USB)"
 # имя файла видно в Dock у окна iPhone — поэтому «Takeone iPhone», а не ios_capture
-swiftc -O "$ROOT/app/ios_capture.swift" -o "$BIN/Takeone iPhone"
+# macOS 11+: значки кнопок (SF Symbols) и переключатель в окне iPhone
+swiftc -O -target "$(uname -m)-apple-macos11.0" "$ROOT/app/ios_capture.swift" -o "$BIN/Takeone iPhone"
 
 # Каждый исполняемый файл должен быть подписан (хотя бы ad-hoc), иначе macOS его не запустит
 for f in "$BIN/scrcpy/scrcpy" "$BIN/scrcpy/adb" "$BIN/ffmpeg/ffmpeg" "$BIN/Takeone iPhone"; do

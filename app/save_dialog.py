@@ -54,6 +54,7 @@ class SaveDialog(tk.Toplevel):
 
     def __init__(self, parent, app_name, name, kind="android", title="Сохранить запись", info="",
                  can_delete=True, folder=None):
+        parent = visible_parent(parent)
         super().__init__(parent, bg=C["bg"])
         self.app_name, self.kind, self.can_delete = app_name, kind, can_delete
         self.result = ("cancel", None)
@@ -131,6 +132,20 @@ class SaveDialog(tk.Toplevel):
             self.grab_set()
         except tk.TclError:
             pass
+        # поверх всех окон (и окон iPhone из других программ), чтобы диалог не потерялся
+        try:
+            self.lift()
+            self.focus_force()
+            self.attributes("-topmost", True)
+            self.after(600, self._untop)
+        except tk.TclError:
+            pass
+
+    def _untop(self):
+        try:
+            self.attributes("-topmost", False)
+        except tk.TclError:
+            pass
 
     def _center(self, parent):
         try:
@@ -190,6 +205,21 @@ class SaveDialog(tk.Toplevel):
 
 
 OPEN = [0]  # сколько окон сохранения сейчас открыто (чтобы следующее подождало)
+
+
+def visible_parent(parent):
+    """У какого окна показать диалог. Если окно трансляции свёрнуто или скрыто — у главного окна:
+    иначе диалог откроется за всеми окнами, его не найти, а нажатия в программе он уже заблокировал."""
+    try:
+        top = parent.winfo_toplevel() if parent is not None else None
+        if top is not None and top.winfo_viewable() and top.state() not in ("iconic", "withdrawn"):
+            return top
+        root = top._root() if top is not None else tk._default_root
+        if root is not None and root.state() in ("iconic", "withdrawn"):
+            root.deiconify()
+        return root
+    except tk.TclError:
+        return parent
 
 
 def ask(parent, app_name, name, **kw):

@@ -1,5 +1,6 @@
 """Иконка Takeone: телефон с красной точкой записи. badge="usb" / "wifi" — значок в углу
-для окон iPhone по кабелю и по Wi-Fi, чтобы в Dock их было видно и не путать с главным окном."""
+для окон iPhone по кабелю и по Wi-Fi, чтобы в Dock их было видно и не путать с главным окном;
+badge="android" — у самой Takeone, пока открыты трансляции Android."""
 import os
 
 from PIL import Image, ImageDraw
@@ -9,6 +10,7 @@ LIGHT = (236, 240, 247, 255)
 SCREEN = (58, 66, 88, 255)
 RED = (235, 64, 52, 255)
 BLUE = (64, 140, 255, 255)
+GREEN = (61, 200, 120, 255)
 
 
 def draw(size=1024, badge=None):
@@ -31,12 +33,19 @@ def draw(size=1024, badge=None):
 
 
 def _badge(d, kind):
-    # синий кружок в левом верхнем углу
+    # кружок в левом верхнем углу: синий — iPhone, зелёный — Android
     cx, cy, r = 300, 290, 165
     d.ellipse([cx - r - 22, cy - r - 22, cx + r + 22, cy + r + 22], fill=BG)
-    d.ellipse([cx - r, cy - r, cx + r, cy + r], fill=BLUE)
+    d.ellipse([cx - r, cy - r, cx + r, cy + r], fill=GREEN if kind == "android" else BLUE)
     w = (255, 255, 255, 255)
-    if kind == "wifi":
+    if kind == "android":  # голова робота Android: полукруг, глаза, антенны
+        hy = cy + 50
+        d.line([cx - 50, hy - 75, cx - 82, hy - 122], fill=w, width=16)
+        d.line([cx + 50, hy - 75, cx + 82, hy - 122], fill=w, width=16)
+        d.pieslice([cx - 105, hy - 105, cx + 105, hy + 105], 180, 360, fill=w)
+        for ex in (cx - 45, cx + 45):
+            d.ellipse([ex - 15, hy - 52, ex + 15, hy - 22], fill=GREEN)
+    elif kind == "wifi":
         oy = cy + 70  # центр дуг — внизу кружка
         for rad in (190, 128, 66):
             d.arc([cx - rad, oy - rad, cx + rad, oy + rad], 225, 315, fill=w, width=30)

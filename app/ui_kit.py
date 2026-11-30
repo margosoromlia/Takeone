@@ -860,6 +860,43 @@ class Toggle(_Canvas):
         self.configure(cursor="")
 
 
+class ModeSwitch(tk.Frame):
+    """«Все ×N» с переключателем в окне трансляции: включено — «Запись» пишет все открытые устройства
+    в одно видео, выключено — только это. Положение задаёт окно через set() — по тому, что получилось."""
+
+    def __init__(self, parent, command, bg=None):
+        bg = bg or bg_of(parent)
+        super().__init__(parent, bg=bg)
+        self.command, self.tip, self.state = command, "", None
+        self.var = tk.BooleanVar(value=False)
+        self.lbl = label(self, "Все", 12, C["text2"], weight="semibold", bg=bg)
+        self.lbl.pack(side="left", padx=(0, 6))
+        self.tg = Toggle(self, self.var, self._flip, bg=bg)
+        self.tg.pack(side="left")
+        self.lbl.bind("<ButtonRelease-1>", lambda e: self.tg.toggle())
+        for w in (self.lbl, self.tg):
+            Tooltip(w, lambda: self.tip)
+
+    def _flip(self):
+        self.var.set(not self.var.get())  # Toggle уже щёлкнул — вернуть; настоящее положение придёт в set()
+        self.command()
+
+    def set(self, n, on, can, what="телефон"):
+        st = (n, on, can, what)
+        if st == self.state:
+            return
+        self.state = st
+        self.lbl.configure(text=f"Все ×{n}", fg=C["text"] if (on and can) else (C["text2"] if can else C["dim"]))
+        if self.var.get() != on:
+            self.var.set(on)
+        self.tg.set_enabled(can)
+        self.tip = (f"Включено: «Запись» пишет все {n} устройства в одно видео. Выключите — будет писаться "
+                    f"только этот {what}" if on else
+                    f"Выключено: «Запись» пишет только этот {what}. Включите — все {n} в одно видео")
+        if not can:
+            self.tip += " (переключить можно после остановки записи)"
+
+
 class Field(_Canvas):
     """Поле ввода в рамке со скруглением."""
 
