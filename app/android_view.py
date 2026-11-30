@@ -70,10 +70,21 @@ def msg_key(action, keycode):
     return struct.pack(">BBiii", MSG_KEYCODE, action, keycode, 0, 0)
 
 
+CLIPBOARD_MAX = (1 << 18) - 14  # предел scrcpy для текста буфера обмена, байт
+
+
 def msg_paste(text):
     """Положить текст в буфер обмена телефона и сразу вставить (TYPE_SET_CLIPBOARD, paste=true)."""
     data = text.encode("utf-8")
+    if len(data) > CLIPBOARD_MAX:  # обрезать по границе символа
+        data = data[:CLIPBOARD_MAX].decode("utf-8", "ignore").encode("utf-8")
     return struct.pack(">BQBI", 9, 0, 1, len(data)) + data
+
+
+def msg_get_clipboard(cut=False):
+    """Попросить телефон скопировать выделенное (Ctrl+C / Ctrl+X на телефоне) и прислать текст буфера.
+    TYPE_GET_CLIPBOARD, copy_key: 1 — копировать, 2 — вырезать."""
+    return struct.pack(">BB", 8, 2 if cut else 1)
 
 
 def msg_text(text):
@@ -361,10 +372,29 @@ class AndroidLink:
             pass  # звук не критичен; конец сессии ловит видеопоток
 
     def _control_drain(self):
+        """Сообщения от телефона: буфер обмена (после Cmd+C в окне), подтверждения, UHID."""
         try:
-            while self.control.recv(4096):
-                pass
-        except OSError:
+            while True:
+                kind = recv_exact(self.control, 1)[0]
+                if kind == 0:  # DEVICE_MSG_TYPE_CLIPBOARD: длина u32 + текст
+                    n = struct.unpack(">I", recv_exact(self.control, 4))[0]
+                    text = recv_exact(self.control, n).decode("utf-8", "replace") if n else ""
+                    cb = getattr(self, "on_clipboard", None)
+                    if cb:
+                        try:
+                            cb(text)
+                        except Exception:  # noqa
+                            pass
+                elif kind == 1:  # ACK_CLIPBOARD: sequence u64
+                    recv_exact(self.control, 8)
+                elif kind == 2:  # UHID_OUTPUT: id u16 + size u16 + данные
+                    _, size = struct.unpack(">HH", recv_exact(self.control, 4))
+                    recv_exact(self.control, size)
+                else:  # неизвестное — дальше не разобрать, просто дочитываем
+                    while self.control.recv(4096):
+                        pass
+                    return
+        except (OSError, ConnectionError, EOFError, struct.error):
             pass
 
     # --- управление
@@ -650,7 +680,8 @@ class Recorder:
     FRAME_US = 16_667
 
     def __init__(self, path, size, audio_asc, timeline=None):
-        self.path, self.size, self.asc, self.timeline = path, size, audio_asc, timeline
+        self.path, self._size, self.asc, self.timeline = path, size, audio_asc, timeline
+        self.first_us = None  # где на общих часах начинается этот файл (устройство добавили во время записи)
         self.lock = threading.Lock()
         self.mkv = None
         self.active = False
@@ -660,6 +691,10 @@ class Recorder:
         self.audio_from = None
         self.prev_pts = None
         self.gap = self.FRAME_US  # реальный интервал между кадрами
+
+    @property
+    def size(self):
+        return self._size() if callable(self._size) else self._size
 
     def start(self):
         with self.lock:
@@ -687,10 +722,13 @@ class Recorder:
                     avcc = avcc_from_config(config)
                     if avcc is None:
                         return
-                    self.mkv = MkvWriter(self.path, avcc, self.size[0], self.size[1], self.asc)
+                    w, h = self.size
+                    self.mkv = MkvWriter(self.path, avcc, w, h, self.asc)
                 base = 0 if self.last_rec is None else self.last_rec + self.gap
                 if self.timeline is not None:
                     base = max(base, self.timeline.now_us())
+                if self.first_us is None:
+                    self.first_us = base
                 self.offset = pts - base
                 self.audio_from = pts
                 self.waiting_key = False
@@ -714,6 +752,84 @@ class Recorder:
             if self.mkv:
                 self.mkv.close()
             return self.mkv is not None and self.mkv.frames > 0
+
+
+class ReplayBuffer:
+    """Последние секунды трансляции в памяти — сжатые пакеты как пришли с телефона (это почти ничего
+    не стоит: ~1 МБ в секунду). Хранится от опорного кадра до «сейчас»: N секунд и ещё до 10 с до
+    ближайшего опорного кадра (телефон присылает их примерно раз в 10 секунд)."""
+
+    def __init__(self, seconds=30):
+        self.seconds = seconds
+        self.lock = threading.Lock()
+        self.v = collections.deque()  # (время прихода, pts мкс, опорный?, данные, config)
+        self.a = collections.deque()  # (время прихода, pts мкс, данные)
+        self._trim_at = 0.0
+
+    def video(self, data, pts, key, config):
+        now = time.monotonic()
+        with self.lock:
+            self.v.append((now, pts, key, data, config))
+            if now >= self._trim_at:
+                self._trim_at = now + 1.0
+                self._trim(now)
+
+    def audio(self, data, pts):
+        with self.lock:
+            self.a.append((time.monotonic(), pts, data))
+
+    def _trim(self, now):
+        horizon = now - self.seconds - 0.5
+        cut = None
+        for i, item in enumerate(self.v):  # последний опорный кадр не позже горизонта
+            if item[0] > horizon:
+                break
+            if item[2]:
+                cut = i
+        for _ in range(cut or 0):
+            self.v.popleft()
+        if self.v:
+            first = self.v[0][1]
+            while self.a and self.a[0][1] < first:
+                self.a.popleft()
+        while self.a and self.a[0][0] < horizon - 15:
+            self.a.popleft()
+
+    def clear(self):
+        with self.lock:
+            self.v.clear()
+            self.a.clear()
+
+    def snapshot(self):
+        with self.lock:
+            return list(self.v), list(self.a)
+
+    def write(self, path, size, asc, snap=None):
+        """Записать буфер (или снимок) в MKV. Возвращает (путь, время прихода первого кадра, длительность, с)."""
+        v, a = snap if snap is not None else self.snapshot()
+        start = next((i for i, x in enumerate(v) if x[2]), None)
+        if start is None or not size:
+            return None
+        v = v[start:]
+        avcc = avcc_from_config(v[0][4])
+        if avcc is None:
+            return None
+        base = v[0][1]
+        mkv = MkvWriter(path, avcc, size[0], size[1], asc)
+        a = [x for x in a if x[1] >= base] if asc is not None else []
+        ia = 0
+        last = -1
+        for _, pts, key, data, _cfg in v:
+            while ia < len(a) and a[ia][1] <= pts:
+                mkv.audio(a[ia][1] - base, a[ia][2])
+                ia += 1
+            ts = pts - base
+            if ts <= last:
+                continue
+            mkv.video(ts, key, data)
+            last = ts
+        mkv.close()
+        return path, v[0][0], (v[-1][1] - base) / 1e6
 
 
 # --- сохранение: перепаковка, сжатие до лимита, склейка нескольких телефонов ---------------
@@ -944,10 +1060,13 @@ def export_cut(ffmpeg, src, dest, segments, limit_mb, progress, tmpdir):
     encode(ffmpeg, ins, filt, dest, total, limit_mb, has_audio, progress, tmpdir)
 
 
-def save_combined(ffmpeg, paths, sizes, dest, duration, limit_mb, progress, tmpdir):
+def save_combined(ffmpeg, paths, sizes, dest, duration, limit_mb, progress, tmpdir, starts=None, head=0.0):
     """Несколько телефонов в одно видео: рядом слева направо, одной высоты, без звука, 30 к/с.
-    Файлы записаны по общим часам, поэтому -copyts сохраняет синхронность."""
+    Файлы записаны по общим часам. starts — где на этих часах начинается каждый файл: устройство,
+    добавленное во время записи, получает в начале чёрную вставку такой длины (ffmpeg с -start_at_zero
+    иначе сдвинул бы его к началу видео)."""
     n = len(paths)
+    starts = list(starts or [0.0] * n)
     h = min(min(s[1] for s in sizes), 1920)
     if limit_mb:
         h = height_for_bitrate(target_bitrate(limit_mb, duration, 0) / n, h)
@@ -955,7 +1074,8 @@ def save_combined(ffmpeg, paths, sizes, dest, duration, limit_mb, progress, tmpd
     gap = max(8, h // 120) & ~1
     parts = []
     for i in range(n):
-        f = f"[{i}:v]fps=30,scale=-2:{h}:flags=bicubic,setsar=1"
+        pad = f"tpad=start_duration={starts[i]:.3f}:start_mode=add:color=black," if starts[i] >= 0.3 else ""
+        f = f"[{i}:v]{pad}fps=30,scale=-2:{h}:flags=bicubic,setsar=1"
         if i < n - 1:
             f += f",pad=iw+{gap}:ih:0:0:color=black"
         parts.append(f + f"[v{i}]")
@@ -967,15 +1087,47 @@ def save_combined(ffmpeg, paths, sizes, dest, duration, limit_mb, progress, tmpd
     for p in paths:
         in_args += ["-i", p]
     filt = ["-filter_complex", ";".join(parts), "-map", "[v]"]
+    if head > 0.05:  # «последние N секунд»: начало буфера отбросить (точно по кадру)
+        filt += ["-ss", f"{head:.3f}"]
     encode(ffmpeg, in_args, filt, dest, duration, limit_mb, False, progress, tmpdir)
 
 
+def save_clip(ffmpeg, src, dest, head, duration, limit_mb, progress, tmpdir):
+    """Один телефон, «последние N секунд»: с точной обрезкой начала (кодирование, со звуком)."""
+    has_audio = "Audio:" in _run([ffmpeg, "-hide_banner", "-i", src]).stderr
+    encode(ffmpeg, ["-ss", f"{max(0.0, head):.3f}", "-i", src], ["-map", "0:v:0"] + (["-map", "0:a:0"] if has_audio else []),
+           dest, duration, limit_mb, has_audio, progress, tmpdir)
+
+
 # --- оформление (общий набор виджетов «Студийный графит») ---------------------------------
-from ui_kit import (C, IconButton, RecPill, Button, box, paint, font, measure, icon_shapes,  # noqa: E402
+from ui_kit import (C, IconButton, RecPill, Button, box, paint, font, measure, icon_shapes, shortcut,  # noqa: E402
                     fmt_hms, plural)
 
-TOP_H, BOT_H = 48, 44
-MIN_W = 296
+TOP_H, BOT_H = 44, 38  # тоньше панели — больше места под экран телефона
+MIN_W = 336  # уже нельзя: не влезут кнопки верхней панели
+TITLE_H = 28 if IS_MAC else 32  # заголовок окна, который рисует система
+
+
+def work_area(widget):
+    """Свободная часть главного экрана — без строки меню и Dock (Mac) или панели задач (Windows):
+    (x, y, ширина, высота) в тех же координатах, что и у окон Tk."""
+    sw, sh = widget.winfo_screenwidth(), widget.winfo_screenheight()
+    try:
+        if IS_MAC:
+            from AppKit import NSScreen
+            scr = NSScreen.screens()[0]  # экран со строкой меню — от него считает Tk
+            full, vis = scr.frame(), scr.visibleFrame()
+            top = int(full.size.height - (vis.origin.y + vis.size.height))  # Cocoa считает снизу
+            return int(vis.origin.x), top, int(vis.size.width), int(vis.size.height)
+        if IS_WIN:
+            import ctypes
+            from ctypes import wintypes
+            rc = wintypes.RECT()
+            if ctypes.windll.user32.SystemParametersInfoW(0x30, 0, ctypes.byref(rc), 0):  # SPI_GETWORKAREA
+                return rc.left, rc.top, rc.right - rc.left, rc.bottom - rc.top
+    except Exception:  # noqa — не вышло узнать: обычный запас под меню и панель
+        pass
+    return 0, 30, sw, sh - 30 - 50
 
 
 def open_folder(path):
@@ -1026,8 +1178,9 @@ class WindowLayout:
         widths = [w.winfo_width() for w in ws]
         gap = 14
         total = sum(widths) + gap * (len(ws) - 1)
-        sw = ws[0].winfo_screenwidth()
-        x = max(0, (sw - total) // 2)
+        ax, ay, aw, _ = work_area(ws[0])
+        sw = ax + aw
+        x = max(ax, ax + (aw - total) // 2)
         if main_shown:
             mw = main.winfo_width()
             right = main.winfo_rootx() + mw + gap
@@ -1042,7 +1195,7 @@ class WindowLayout:
                 except (tk.TclError, ValueError, IndexError):
                     x = sw - total
         for w, wd in zip(ws, widths):
-            w.geometry(f"+{x}+30")
+            w.geometry(f"+{x}+{ay + 4}")  # сразу под строкой меню
             x += wd + gap
 
 
@@ -1068,6 +1221,8 @@ class RecordGroup:
         self.rec_extras = []
         self.dialog_parent = None   # главное окно — для диалогов, когда окон Android нет
         self.on_done = None         # сообщить главному окну: (текст, папка)
+        self.replay_sec = 30        # «последние N секунд»
+        self._replay_busy = False
 
     @property
     def multi(self):
@@ -1075,7 +1230,61 @@ class RecordGroup:
 
     def add(self, w):
         self.members.append(w)
+        if self.state in ("recording", "paused"):
+            # окно ещё создаётся — подключить к записи, когда оно будет готово
+            w.after_idle(lambda: self._join(w))
 
+    def _ensure_timeline(self):
+        """Переход одиночной записи в общую: общие часы, выставленные на уже записанное время."""
+        if self.timeline is None:
+            tl = Timeline()
+            now = time.monotonic()
+            tl.t0 = now - self.time()
+            if self.state == "paused":
+                tl.pause_at = now
+            self.timeline = tl
+            for m in self.members:
+                rec = m.recorder
+                if rec is not None:
+                    with rec.lock:
+                        rec.timeline = tl
+        self.multi_rec = True
+
+    def _join(self, w):
+        """Устройство добавили, пока идёт запись (или пауза): оно пишется с этого момента,
+        а в общем видео до этого момента на его месте — чёрный экран."""
+        if w not in self.members or w.recorder is not None or w.ended is not None \
+                or self.state not in ("recording", "paused"):
+            return
+        self._ensure_timeline()
+        self._joined = getattr(self, "_joined", 0) + 1
+        w.recorder = Recorder(os.path.join(self.tmp, f"join{self._joined}.mkv"), lambda: w.dev_size, None,
+                              self.timeline)
+        if self.state == "recording":
+            w.recorder.start()
+            w.link.reset_video()
+        self.refresh()
+        self.toast(f"{w.link.device_name} добавлен в запись" +
+                   (" — начнёт писаться, когда продолжите" if self.state == "paused" else "") +
+                   ". До этого момента на его месте будет чёрный экран, звук в общей записи не пишется")
+
+    def set_extras(self, xs):
+        """Список iPhone/iPad группы. Новые во время записи присоединяются к ней с этого момента."""
+        new = [x for x in xs if x not in self.extras]
+        self.extras = list(xs)
+        if self.state not in ("recording", "paused"):
+            return
+        for x in new:
+            if not getattr(x, "joinable", x.ready)():
+                continue
+            self._ensure_timeline()
+            x.join_offset = self.time()
+            x.ext_start()
+            if self.state == "paused":
+                x.ext_pause()
+            self.rec_extras.append(x)
+        if new:
+            self.refresh()
     def remove(self, w):
         if w in self.members:
             self.members.remove(w)
@@ -1116,7 +1325,9 @@ class RecordGroup:
             w.recorder.start()
             w.link.reset_video()  # телефон сразу присылает ключевой кадр
         for x in self.rec_extras:
+            x.join_offset = 0.0
             x.ext_start()
+        self._joined = 0
         self.state, self.elapsed, self.since = "recording", 0.0, time.monotonic()
         self.refresh()
         self.toast("Общая запись началась" if self.multi_rec else "Запись началась")
@@ -1156,7 +1367,7 @@ class RecordGroup:
         for w in self.members:
             rec, w.recorder = w.recorder, None
             if rec is not None and rec.stop():
-                out.append((rec.path, rec.size))
+                out.append((rec.path, rec.size, (rec.first_us or 0) / 1e6 if rec.timeline else 0.0))
         return out
 
     def discard(self):
@@ -1247,15 +1458,15 @@ class RecordGroup:
                         r = None
                         x.ext_error = str(e)
                     if r:
-                        allf.append(r)
+                        allf.append((r[0], r[1], getattr(x, "join_offset", 0.0) or 0.0))
                     if x.ext_error:
                         skipped.append(f"{x.label}: {x.ext_error.splitlines()[0][:220]}")
                 if not allf:
                     raise RuntimeError("не получилось забрать видео с устройств" +
                                        ("".join("\n• " + t for t in skipped)))
                 if len(allf) > 1:
-                    save_combined(self.ffmpeg, [p for p, _ in allf], [s for _, s in allf], dest,
-                                  duration, limit, progress, tmp)
+                    save_combined(self.ffmpeg, [f[0] for f in allf], [f[1] for f in allf], dest,
+                                  duration, limit, progress, tmp, starts=[f[2] for f in allf])
                 else:
                     save_single(self.ffmpeg, allf[0][0], dest, limit, progress, tmp)
                 shutil.rmtree(tmp, ignore_errors=True)
@@ -1283,6 +1494,106 @@ class RecordGroup:
 
         threading.Thread(target=work, daemon=True).start()
 
+    def save_replay(self, parent=None):
+        """«Последние N секунд»: сохранить то, что уже было, даже если запись не включали.
+        В группе из нескольких устройств — все в одно видео рядом (как общая запись). Идущую запись не трогает."""
+        n = int(self.replay_sec)
+        if self._replay_busy:
+            self.toast("Ещё сохраняю прошлый кусок — подождите немного")
+            return
+        if not self.ffmpeg:
+            messagebox.showerror(self.app_name, "Не найден ffmpeg — сохранить не получится.", parent=parent)
+            return
+        t_press, wall = time.monotonic(), time.time()
+        wins = [w for w in self.alive() if getattr(w, "replay", None) is not None and w.dev_size]
+        xs = [x for x in self.extras if hasattr(x, "ext_replay") and x.alive()]
+        multi = len(wins) + len(xs) > 1
+        snaps = [(w, w.replay.snapshot(), w.dev_size, None if multi else w.aconf) for w in wins]
+        snaps = [sn for sn in snaps if any(item[2] for item in sn[1][0])]  # есть хоть один опорный кадр
+        if not snaps and not xs:
+            self.toast("Сохранять пока нечего — трансляция только началась")
+            return
+        parent = parent or (self.members[0] if self.members else self.dialog_parent)
+        stamp = datetime.datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
+        if multi:
+            label = "вместе"
+        elif snaps:
+            ln = snaps[0][0].link
+            label = (ln.props.get("model") or ln.device_name) or ""
+        else:
+            label = xs[0].label
+        label = "".join(ch if ch.isalnum() or ch in "-" else "_" for ch in label).strip("_")[:30]
+        import save_dialog
+        folder = save_dialog.last_dir(self.video_dir)
+        ext = save_dialog.load_prefs().get("ext_android", "mp4")
+        k = len(snaps) + len(xs)
+        res, dest = save_dialog.ask(
+            parent, self.app_name, save_dialog.unique_name(folder, f"{self.app_name}_последние{n}с_{label}_{stamp}", ext),
+            kind="android", folder=folder, title=f"Сохранить последние {n} секунд",
+            info=(f"{k} {plural(k, 'устройство', 'устройства', 'устройств')} вместе, без звука" if multi else
+                  "То, что было на экране до нажатия кнопки"))
+        if res != "save":
+            return
+        self._replay_busy = True
+        self.toast(f"Сохраняю последние {n} с…", sticky=True)
+        tmp = tempfile.mkdtemp(prefix="takeone_replay_", dir=self.tmp_root)
+        limit = self.limit_mb
+        t0 = t_press - n
+        skipped = []
+
+        def work():
+            err = None
+            try:
+                files = []  # (путь, размер, время прихода первого кадра)
+                for i, (w, snap, size, asc) in enumerate(snaps):
+                    r = w.replay.write(os.path.join(tmp, f"r{i}.mkv"), size, asc, snap)
+                    if r:
+                        files.append((r[0], size, r[1]))
+                for i, x in enumerate(xs):
+                    try:
+                        r = x.ext_replay(tmp, wall - n, wall)
+                        files.append((r[0], r[1], t0))
+                    except Exception as e:  # noqa
+                        skipped.append(f"{x.label}: {str(e).splitlines()[0][:200]}")
+                if not files:
+                    raise RuntimeError("в памяти нет видео — трансляция только началась" +
+                                       "".join("\n• " + t for t in skipped))
+                if len(files) == 1:
+                    path, _size, first = files[0]
+                    head = max(0.0, t0 - first)
+                    save_clip(self.ffmpeg, path, dest, head, min(n, t_press - first), limit, None, tmp)
+                else:
+                    base = min(f[2] for f in files)
+                    save_combined(self.ffmpeg, [f[0] for f in files], [f[1] for f in files], dest,
+                                  n, limit, None, tmp, starts=[f[2] - base for f in files],
+                                  head=max(0.0, t0 - base))
+            except Exception as e:  # noqa
+                err = str(e)
+            finally:
+                shutil.rmtree(tmp, ignore_errors=True)
+            try:
+                parent.after(0, lambda: finish(err))
+            except (RuntimeError, tk.TclError):
+                pass
+
+        def finish(err):
+            self._replay_busy = False
+            if err:
+                self.toast("Не получилось сохранить последние секунды")
+                messagebox.showerror(self.app_name, "Не удалось сохранить последние секунды:\n" + err, parent=parent)
+                return
+            mb = os.path.getsize(dest) / 1_000_000
+            remember_video(dest)
+            msg = f"Сохранено: последние {n} с · {os.path.basename(dest)} · {mb:.1f} МБ"
+            self.toast(msg, os.path.dirname(dest))
+            if self.on_done:
+                self.on_done(msg, os.path.dirname(dest))
+            if skipped:
+                messagebox.showwarning(self.app_name, "Сохранено, но не со всех устройств:\n\n" + "\n\n".join(skipped),
+                                       parent=parent)
+
+        threading.Thread(target=work, daemon=True).start()
+
     def save_card(self, info):
         for w in self.members:
             w._save_card(info)
@@ -1302,7 +1613,7 @@ class RecordGroup:
 
 # --- окно телефона -------------------------------------------------------------------------
 class DeviceWindow(tk.Toplevel):
-    def __init__(self, master, link, group, shots_dir, on_closed, size_frac=0.86, app_name="Takeone",
+    def __init__(self, master, link, group, shots_dir, on_closed, size_frac=1.0, app_name="Takeone",
                  layout=None, sharp=True):
         super().__init__(master, bg=C["video"])
         self.link, self.group, self.shots_dir = link, group, shots_dir
@@ -1336,6 +1647,7 @@ class DeviceWindow(tk.Toplevel):
         self.ended = None
         self.ended_handled = False
         self.recorder = None
+        self.replay = ReplayBuffer(getattr(group, "replay_sec", 30))  # «последние N секунд»
         self._toast_job = None
         self._closing = False
 
@@ -1372,6 +1684,9 @@ class DeviceWindow(tk.Toplevel):
         self.b_shot = IconButton(right, "camera", self.screenshot, "Скриншот  (Ctrl+Shift+S)", bg=bar)
         self.b_sound.pack(side="right")
         self.b_shot.pack(side="right", padx=(0, 2))
+        # «все вместе / только этот» — видна, когда открыто больше одного устройства (см. mode_hook)
+        self.b_mode = IconButton(right, "phones", self._mode_click, "", bg=bar)
+        self.mode_hook = None  # (состояние() -> (сколько открыто, вместе?, идёт запись?), переключить())
 
         bottom = tk.Frame(self, bg=bar, height=BOT_H)
         bottom.pack(side="bottom", fill="x")
@@ -1379,12 +1694,18 @@ class DeviceWindow(tk.Toplevel):
         tk.Frame(self, bg=C["line"], height=1).pack(side="bottom", fill="x")
         nav = tk.Frame(bottom, bg=bar)
         nav.place(relx=0.5, rely=0.5, anchor="center")
+        # «последние N секунд» — слева внизу, чтобы верхняя панель не стала шире
+        self.b_replay = Button(bottom, f"{getattr(self.group, 'replay_sec', 30)} с", self.save_replay, kind="quiet",
+                               icon="history", height=28, radius=7, size=12,
+                               tip="Сохранить то, что было на экране за последние секунды, — даже если запись "
+                                   "не включали  (Cmd/Ctrl+L)")
+        self.b_replay.place(x=6, rely=0.5, anchor="w")
         self.nav_buttons = []
         for icon, code, tip in (("back", KEY_BACK, "Назад  (Esc, правая кнопка мыши)"),
                                 ("home", KEY_HOME, "Домой  (средняя кнопка мыши)"),
                                 ("recents", KEY_APP_SWITCH, "Недавние приложения")):
             b = IconButton(nav, icon, lambda c=code: self.link.key(c), tip, bg=bar)
-            b.pack(side="left", padx=20)
+            b.pack(side="left", padx=12)
             self.nav_buttons.append(b)
 
         self.canvas = tk.Canvas(self, bg=C["video"], highlightthickness=0, bd=0, width=MIN_W, height=640)
@@ -1464,6 +1785,35 @@ class DeviceWindow(tk.Toplevel):
         c = self.canvas
         return max(c.winfo_width(), int(c.cget("width"))), max(c.winfo_height(), int(c.cget("height")))
 
+    def _mode_click(self):
+        if self.mode_hook is None:
+            return
+        n, together, rec = self.mode_hook[0]()
+        if rec:
+            self._toast("Переключить можно после остановки записи")
+            return
+        self.mode_hook[1]()
+        n, together, _ = self.mode_hook[0]()
+        self._toast(f"Запись всех {n} устройств — в одно видео" if together else
+                    "Теперь «● Запись» в этом окне пишет только этот телефон")
+
+    def _update_mode(self):
+        hook = self.mode_hook
+        n, together, rec = hook[0]() if hook else (1, False, False)
+        if n < 2:
+            if self.b_mode.winfo_ismapped():
+                self.b_mode.pack_forget()
+            return
+        if not self.b_mode.winfo_ismapped():
+            self.b_mode.pack(side="right", padx=(0, 2), after=self.b_shot)
+        if together:
+            tip = f"Сейчас: все {n} — в одно видео. Нажмите, чтобы записывать только этот телефон"
+        else:
+            tip = f"Сейчас: только этот телефон. Нажмите, чтобы записывать все {n} в одно видео"
+        if rec:
+            tip += " (после остановки записи)"
+        self.b_mode.set("phones" if together else "phone", not rec, tip, tone="raised" if together else "")
+
     def _rec_click(self):
         if self.group.state == "idle":
             self.group.start()
@@ -1494,6 +1844,7 @@ class DeviceWindow(tk.Toplevel):
                          "Продолжить  (Ctrl+P)" if s == "paused" else "Пауза  (Ctrl+P)")
         self.b_stop.set(enabled=active, tone="raised" if active else "")
         self.b_shot.set(enabled=alive and self.shown_seq >= 0)
+        self._update_mode()
         if self.player is None:
             self.b_sound.set("muted", False, "Звук недоступен (нужен Android 11+ и включённый звук)", tone="")
         else:
@@ -1535,6 +1886,7 @@ class DeviceWindow(tk.Toplevel):
         rec = self.recorder
         if rec:
             rec.video(data, pts, key, config)
+        self.replay.video(data, pts, key, config)
         self.decoder.decode(data)
 
     def _on_audio_config(self, aconf):
@@ -1546,6 +1898,7 @@ class DeviceWindow(tk.Toplevel):
         rec = self.recorder
         if rec:
             rec.audio(data, pts)
+        self.replay.audio(data, pts)
         if self.player:
             self.player.push(data)
 
@@ -1827,10 +2180,11 @@ class DeviceWindow(tk.Toplevel):
         При повороте телефона окно поворачивается вместе с ним."""
         w, h = self.dev_size
         self.sized_for = self.dev_size
-        sw, sh = self.winfo_screenwidth(), self.winfo_screenheight()
+        ax, ay, aw, ah = work_area(self)
         n = max(1, len(self.layout.windows))
-        max_vh = int(sh * self.size_frac) - TOP_H - BOT_H - 2 - 30
-        max_vw = int(sw * 0.94 / n) - 14
+        # size_frac — доля свободной высоты экрана: «Большой» (1.0) — окно во всю высоту без строки меню и Dock
+        max_vh = int((ah - TITLE_H - 10) * self.size_frac) - TOP_H - BOT_H - 2
+        max_vw = int(aw * 0.96 / n) - 14
         scale = min(max_vh / h, max_vw / w, 1.0)
         if w * scale < MIN_W:
             scale = MIN_W / w
@@ -1903,16 +2257,13 @@ class DeviceWindow(tk.Toplevel):
         c.bind("<MouseWheel>", self._wheel)
         c.bind("<Button-4>", lambda e: self._scroll_at(e, 1))
         c.bind("<Button-5>", lambda e: self._scroll_at(e, -1))
+        # все сочетания с Cmd/Ctrl разбираются в _key по месту клавиши — так они работают и на русской раскладке
         self.bind("<KeyPress>", self._key)
-        mods = ["Control"] + (["Command"] if IS_MAC else [])
-        for m in mods:
-            for seq, fn in (("r", lambda: self.group.start()), ("p", lambda: self.group.toggle_pause()),
-                            ("s", self.stop_rec),
-                            ("S", self.screenshot), ("m", self.toggle_sound)):
-                try:
-                    self.bind(f"<{m}-{seq}>", lambda e, f=fn: (f(), "break")[1])
-                except tk.TclError:
-                    pass
+        # на Mac Cmd+V/C/X может прийти не нажатием, а командой меню «Вставить/Скопировать/Вырезать»
+        for ev, fn in (("<<Paste>>", self.paste_from_computer), ("<<Copy>>", lambda: self.copy_to_computer(False)),
+                       ("<<Cut>>", lambda: self.copy_to_computer(True))):
+            self.bind(ev, lambda e, f=fn: (f(), "break")[1])
+        self.link.on_clipboard = lambda text: self.after(0, self._got_clipboard, text)
 
     def _to_device(self, ex, ey, clamp=False):
         if not self.img_rect or not self.dev_size:
@@ -1959,14 +2310,76 @@ class DeviceWindow(tk.Toplevel):
             self.link.send(msg_scroll(*p, 0, v))
 
     def _key(self, e):
+        letter = shortcut(e)
+        if letter is not None:  # Cmd (Mac) / Ctrl + буква
+            shift = bool(e.state & 0x1)
+            act = {"v": self.paste_from_computer, "c": lambda: self.copy_to_computer(False),
+                   "x": lambda: self.copy_to_computer(True),
+                   "r": self.group.start, "p": self.group.toggle_pause,
+                   "s": self.screenshot if shift else self.stop_rec, "m": self.toggle_sound,
+                   "l": self.save_replay}.get(letter)
+            if act:
+                act()
+            return "break"
         if e.state & 0x4 or (IS_MAC and e.state & 0x8):
-            return  # Ctrl/Cmd — горячие клавиши окна
+            return  # прочие сочетания с Ctrl/Cmd телефону не отправляем
         code = KEYMAP.get(e.keysym)
         if code is not None:
             self.link.key(code)
         elif e.char and e.char.isprintable():
             # scrcpy умеет «печатать» только ASCII; кириллицу и прочее вставляем через буфер обмена
             self.link.send(msg_text(e.char) if e.char.isascii() else msg_paste(e.char))
+
+    def save_replay(self):
+        """«Последние N секунд» (группа решает: только этот телефон или все вместе)."""
+        self.group.save_replay(parent=self)
+
+    # --- буфер обмена: компьютер ⇄ телефон
+    def _once(self, what):
+        """Одно действие — один раз, даже если пришло и нажатием, и командой меню."""
+        now = time.monotonic()
+        last = getattr(self, "_clip_last", {})
+        self._clip_last = last
+        if now - last.get(what, 0) < 0.3:
+            return False
+        last[what] = now
+        return True
+
+    def paste_from_computer(self):
+        """Cmd+V (Ctrl+V): текст из буфера обмена компьютера — в поле на телефоне."""
+        if self.ended is not None or not self._once("paste"):
+            return
+        try:
+            text = self.clipboard_get()
+        except tk.TclError:
+            text = ""
+        if not text:
+            self._toast("В буфере обмена компьютера нет текста")
+            return
+        self.link.send(msg_paste(text))
+        if len(text.encode("utf-8")) > CLIPBOARD_MAX:
+            self._toast("Текст длинный — вставлена только часть")
+
+    def copy_to_computer(self, cut=False):
+        """Cmd+C / Cmd+X: выделенное на телефоне — в буфер обмена компьютера (ответ придёт в _got_clipboard)."""
+        if self.ended is not None or not self._once("copy"):
+            return
+        self._copy_wait = True
+        self.link.send(msg_get_clipboard(cut))
+
+    def _got_clipboard(self, text):
+        if not getattr(self, "_copy_wait", False) or self._closing:
+            return
+        self._copy_wait = False
+        if not text:
+            self._toast("На телефоне ничего не выделено")
+            return
+        try:
+            self.clipboard_clear()
+            self.clipboard_append(text)
+            self._toast("Скопировано с телефона")
+        except tk.TclError:
+            pass
 
     # --- запись (через группу)
     def stop_rec(self, then=None):

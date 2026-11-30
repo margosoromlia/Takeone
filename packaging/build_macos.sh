@@ -40,6 +40,32 @@ echo "== ffmpeg"
 cp "$("$PY" -c 'import imageio_ffmpeg; print(imageio_ffmpeg.get_ffmpeg_exe())')" "$BIN/ffmpeg/ffmpeg"
 chmod +x "$BIN/ffmpeg/ffmpeg" "$BIN/scrcpy/scrcpy" "$BIN/scrcpy/adb"
 
+echo "== Подпись"
+# Постоянный ключ из секрета GitHub (MACOS_SIGN_P12 — base64 файла .p12, MACOS_SIGN_PASSWORD — пароль).
+# С ним у всех сборок одна «личность», и macOS не забывает разрешение на камеру после обновления.
+# Без секрета — как раньше, ad-hoc подпись (разрешение придётся давать заново после каждой сборки).
+SIGN_ID="-"
+if [ -n "${MACOS_SIGN_P12:-}" ]; then
+  KC="$BUILD/sign.keychain-db"
+  KCPASS="takeone-ci-$$"
+  echo "$MACOS_SIGN_P12" | base64 --decode > "$BUILD/sign.p12"
+  security create-keychain -p "$KCPASS" "$KC"
+  security set-keychain-settings -lut 3600 "$KC"
+  security unlock-keychain -p "$KCPASS" "$KC"
+  security import "$BUILD/sign.p12" -k "$KC" -P "${MACOS_SIGN_PASSWORD:-}" -T /usr/bin/codesign
+  security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KCPASS" "$KC" > /dev/null
+  security list-keychains -d user -s "$KC" $(security list-keychains -d user | tr -d '"')
+  # самоподписанный сертификат: доверяем ему для подписи кода (только на этой машине сборки)
+  security find-certificate -c "Takeone Local Signing" -p "$KC" > "$BUILD/sign.pem"
+  sudo security add-trusted-cert -d -r trustRoot -p codeSign -k /Library/Keychains/System.keychain "$BUILD/sign.pem"
+  SIGN_ID="$(security find-identity -v -p codesigning "$KC" | awk '/Takeone Local Signing/ {print $2; exit}')"
+  rm -f "$BUILD/sign.p12"
+  if [ -z "$SIGN_ID" ]; then echo "не найден ключ «Takeone Local Signing» в секрете" >&2; exit 1; fi
+  echo "подпись постоянным ключом: $SIGN_ID"
+else
+  echo "секрета MACOS_SIGN_P12 нет — подпись ad-hoc"
+fi
+
 echo "== iOS-хелпер (запись iPhone по USB)"
 # имя файла видно в Dock у окна iPhone — поэтому «Takeone iPhone», а не ios_capture
 swiftc -O "$ROOT/app/ios_capture.swift" -o "$BIN/Takeone iPhone"
@@ -47,7 +73,7 @@ swiftc -O "$ROOT/app/ios_capture.swift" -o "$BIN/Takeone iPhone"
 # Каждый исполняемый файл должен быть подписан (хотя бы ad-hoc), иначе macOS его не запустит
 for f in "$BIN/scrcpy/scrcpy" "$BIN/scrcpy/adb" "$BIN/ffmpeg/ffmpeg" "$BIN/Takeone iPhone"; do
   xattr -c "$f" 2>/dev/null || true
-  codesign --force --sign - "$f"
+  codesign --force --sign "$SIGN_ID" "$f"
 done
 
 echo "== Иконка"
@@ -58,7 +84,7 @@ echo "== PyInstaller"
   --icon "$BUILD/icon.icns" --osx-bundle-identifier app.takeone \
   --distpath "$BUILD/dist" --workpath "$BUILD/work" --specpath "$BUILD" \
   --add-data "$BIN:bin" \
-  --paths "$ROOT/app" --hidden-import android_view --hidden-import ui_kit --hidden-import editor --hidden-import save_dialog --hidden-import app_icon --collect-submodules av \
+  --paths "$ROOT/app" --hidden-import android_view --hidden-import ui_kit --hidden-import editor --hidden-import save_dialog --hidden-import app_icon --hidden-import airplay_rtp --collect-submodules av \
   --hidden-import mac_video --hidden-import objc --hidden-import AppKit --hidden-import Foundation \
   --hidden-import Quartz \
   "$ROOT/app/takeone.py"
@@ -75,8 +101,9 @@ plutil -replace CFBundleVersion -string "$VERSION" "$PLIST"
 # PyAV для Apple Silicon собран под macOS 14+, для Intel — под 11+
 if [ "$ARCH" = arm64 ]; then MINOS=14.0; else MINOS=11.0; fi
 plutil -replace LSMinimumSystemVersion -string "$MINOS" "$PLIST"
-codesign --force --deep --sign - "$APPDIR"
+codesign --force --deep --sign "$SIGN_ID" "$APPDIR"
 codesign --verify --deep "$APPDIR"
+codesign -d -r- "$APPDIR" 2>&1 | grep -i designated || true
 
 echo "== DMG"
 STAGE="$BUILD/dmg"

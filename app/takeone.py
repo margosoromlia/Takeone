@@ -26,7 +26,7 @@ import ui_kit as ui
 from ui_kit import C
 
 APP = "Takeone"
-VERSION = "1.6.4"
+VERSION = "1.7.0"
 IS_WIN = os.name == "nt"
 IS_MAC = sys.platform == "darwin"
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -150,7 +150,8 @@ def find_scrcpy_server():
     return None, ver
 
 
-WIN_SIZES = {"Маленький": 0.55, "Средний": 0.7, "Большой": 0.86}
+# доля свободной высоты экрана (без строки меню и Dock): «Большой» — во всю высоту
+WIN_SIZES = {"Маленький": 0.68, "Средний": 0.84, "Большой": 1.0}
 SETTINGS = os.path.join(DATA_DIR, "settings.json")
 
 
@@ -235,6 +236,48 @@ def badge_icon(kind):
         return None
 
 
+class CameraDenied(RuntimeError):
+    """macOS не даёт доступ к «камере» — так система называет экран iPhone по кабелю."""
+
+    TEXT = {
+        "denied": "macOS запретила Takeone доступ к камере (так macOS называет iPhone по кабелю). "
+                  "Обычно это разрешение осталось от прошлой версии Takeone: после обновления macOS "
+                  "считает его чужим и молча отказывает.",
+        "refused": "В вопросе macOS про доступ к камере выбрали «Не разрешать».",
+        "restricted": "Доступ к камере запрещён настройками этого Mac — так бывает на рабочих компьютерах, "
+                      "которыми управляет IT-отдел. Разрешить его может только администратор.",
+    }
+
+    def __init__(self, status):
+        self.status = status
+        super().__init__(self.TEXT.get(status, self.TEXT["denied"]))
+
+
+def mac_bundle_id():
+    """Идентификатор собранного приложения (для сброса разрешений) или None при запуске из исходников."""
+    if not (IS_MAC and getattr(sys, "frozen", False)):
+        return None
+    try:
+        from Foundation import NSBundle
+        b = NSBundle.mainBundle().bundleIdentifier()
+        return str(b) if b else "app.takeone"
+    except Exception:  # noqa
+        return "app.takeone"
+
+
+def reset_camera_access():
+    bid = mac_bundle_id()
+    if not bid:
+        return False
+    ok = True
+    for svc in ("Camera", "Microphone"):
+        try:
+            ok = run(["tccutil", "reset", svc, bid], timeout=20).returncode == 0 and ok
+        except (OSError, subprocess.SubprocessError):
+            ok = False
+    return ok
+
+
 def ensure_ios_helper():
     if not IS_MAC:
         raise RuntimeError("Запись экрана iPhone/iPad по USB возможна только на macOS.")
@@ -274,6 +317,9 @@ class IOSEngine:
         self.q = queue.Queue()
         self.tmpdir = self.file = None
         self.close_requested = False  # нажали красную кнопку окна трансляции
+        self.ui_events = []           # кнопки записи в окне хелпера: "record" | "pause" | "stop"
+        self.no_frames = False
+        self._state_sent = None
         self._wlock = threading.Lock()
         safe = re.sub(r"[^A-Za-z0-9]", "", uid)[-12:] or "dev"
         self.log = os.path.join(LOG_DIR, f"ios_helper_{safe}.log")  # у каждого iPhone/iPad свой лог
@@ -292,10 +338,17 @@ class IOSEngine:
 
     def _reader(self):
         for line in self.p.stdout:
-            if line.strip() == "close_request":
+            line = line.strip()
+            if line == "close_request":
                 self.close_requested = True
                 continue
-            self.q.put(line.strip())
+            if line.startswith("ui "):  # нажали кнопку записи в окне iPhone
+                self.ui_events.append(line[3:])
+                continue
+            if line in ("noframes", "frames"):  # картинки с iPhone нет / снова есть
+                self.no_frames = line == "noframes"
+                continue
+            self.q.put(line)
         self.q.put("__eof__")
 
     def _expect(self, word, timeout):
@@ -311,7 +364,10 @@ class IOSEngine:
             if line == "__eof__":
                 raise RuntimeError("iOS-хелпер завершился.\n\n" + tail(self.log))
             if line.startswith("error"):
-                raise RuntimeError(line[5:].strip() or "Неизвестная ошибка iOS-хелпера")
+                msg = line[5:].strip() or "Неизвестная ошибка iOS-хелпера"
+                if msg.startswith("camera_denied"):
+                    raise CameraDenied(msg.split()[-1])
+                raise RuntimeError(msg)
             if line.startswith(word):
                 return line
 
@@ -323,6 +379,22 @@ class IOSEngine:
     def _send(self, cmd, expect, timeout=20):
         self._write(cmd)
         return self._expect(expect, timeout)
+
+    def send_state(self, kind, enabled, title):
+        """Как показать кнопки записи в окне хелпера (шлётся, только когда поменялось)."""
+        st = f"state {kind} {1 if enabled else 0} {title}"
+        if st == self._state_sent:
+            return
+        try:
+            if self.p is not None and self.p.poll() is None:
+                self._write(st)
+                self._state_sent = st
+        except (OSError, ValueError):
+            pass
+
+    def pop_ui(self):
+        ev, self.ui_events = self.ui_events, []
+        return ev
 
     def show(self):
         """Вернуть окно хелпера на экран (развернуть из Dock)."""
@@ -403,63 +475,50 @@ def find_uxplay():
     return next((c for c in cands if os.path.exists(c)), None)
 
 
-_UXAPP_LOCK = threading.Lock()  # приёмники 2 и 3 запускаются параллельно — собирать .app один раз
-
-
-def mac_uxplay_app(ux):
-    with _UXAPP_LOCK:
-        return _mac_uxplay_app(ux)
-
-
-def _mac_uxplay_app(ux):
-    """macOS: копия uxplay внутри «Takeone Wi-Fi.app». Сам по себе uxplay — голая программа, и в Dock
-    у его окна безымянная иконка «exec», а клик по ней не разворачивает окно. Внутри .app у него
-    иконка Takeone со значком Wi-Fi, имя «Takeone Wi-Fi» и обычное поведение приложения.
-    Если что-то не так — возвращаем исходный uxplay."""
-    if not IS_MAC or not ux:
-        return ux
-    import plistlib
-    import shutil
-    try:
-        real = os.path.realpath(ux)
-        st = os.stat(real)
-        app = os.path.join(DATA_DIR, "Takeone Wi-Fi.app")
-        exe = os.path.join(app, "Contents", "MacOS", "uxplay")
-        stamp_f = os.path.join(app, "Contents", "takeone_stamp")
-        stamp = f"v1|{real}|{int(st.st_mtime)}|{st.st_size}"
+def usb_signature(adb):
+    """Что сейчас подключено кабелем: телефоны Android (serial + состояние) и число iPhone/iPad.
+    Дёшево — можно спрашивать раз в пару секунд."""
+    sig = []
+    if adb:
         try:
-            with open(stamp_f, encoding="utf-8") as f:
-                if f.read() == stamp and os.path.exists(exe):
-                    return exe
-        except OSError:
+            r = run([adb, "devices"], timeout=8)
+            started = False
+            for line in r.stdout.splitlines():
+                if line.startswith("List of devices"):
+                    started = True
+                elif started and "\t" in line:
+                    sig.append(tuple(line.split("\t")[:2]))
+        except (OSError, subprocess.SubprocessError):
             pass
-        shutil.rmtree(app, ignore_errors=True)
-        os.makedirs(os.path.dirname(exe))
-        res = os.path.join(app, "Contents", "Resources")
-        os.makedirs(res)
-        shutil.copy2(real, exe)
-        os.chmod(exe, 0o755)
-        import app_icon
-        app_icon.draw(1024, "wifi").save(os.path.join(res, "icon.icns"))
-        with open(os.path.join(app, "Contents", "Info.plist"), "wb") as f:
-            plistlib.dump({
-                "CFBundleName": "Takeone Wi-Fi", "CFBundleDisplayName": "Takeone Wi-Fi",
-                "CFBundleIdentifier": "app.takeone.wifi", "CFBundleExecutable": "uxplay",
-                "CFBundleIconFile": "icon", "CFBundlePackageType": "APPL",
-                "CFBundleShortVersionString": VERSION, "CFBundleVersion": VERSION,
-                "NSHighResolutionCapable": True,
-                "NSLocalNetworkUsageDescription": "Takeone принимает трансляцию экрана iPhone по AirPlay.",
-                "NSBonjourServices": ["_airplay._tcp", "_raop._tcp"],
-            }, f)
-        run(["xattr", "-cr", app], timeout=20)
-        run(["codesign", "--force", "--sign", "-", app], timeout=60)
-        if run([exe, "-h"], timeout=15).returncode not in (0, 1):  # запускается ли копия
-            raise RuntimeError("copy does not run")
-        with open(stamp_f, "w", encoding="utf-8") as f:
-            f.write(stamp)
-        return exe
-    except Exception:  # noqa
-        return ux
+    if IS_MAC:
+        try:
+            r = run(["ioreg", "-p", "IOUSB", "-w0"], timeout=8)
+            sig.append(("ios", len(re.findall(r"\biP(?:hone|ad)\b", r.stdout))))
+        except (OSError, subprocess.SubprocessError):
+            pass
+    return tuple(sorted(sig))
+
+
+def cleanup_old_uxplay():
+    """Один раз за запуск: убрать то, что могло остаться от прошлых запусков.
+    • приёмники uxplay, которые Takeone не закрыл (вылетел или был закрыт принудительно): они держат
+      имя «Takeone» и порты, и iPhone видит «мёртвый» приёмник или не видит новый;
+    • копию uxplay в «Takeone Wi-Fi.app» из 1.6.4 — macOS не пускала её в локальную сеть."""
+    global _UX_CLEANED
+    if _UX_CLEANED:
+        return
+    _UX_CLEANED = True
+    if not IS_WIN:
+        try:
+            run(["pkill", "-f", "takeone_airplay_"], timeout=10)  # наши приёмники: -mp4 …/takeone_airplay_…
+            time.sleep(0.5)
+        except (OSError, subprocess.SubprocessError):
+            pass
+    import shutil
+    shutil.rmtree(os.path.join(DATA_DIR, "Takeone Wi-Fi.app"), ignore_errors=True)
+
+
+_UX_CLEANED = False
 
 
 def uxplay_env(uxplay):
@@ -514,10 +573,12 @@ class AirPlayEngine:
 
     FPS = 30
 
-    def __init__(self, name, port=None, slot=1):
+    def __init__(self, name, port=None, slot=1, in_window=True):
         self.name = (name or "Takeone").strip()
         self.port = port      # для 2-го и 3-го приёмника — свои порты, чтобы не мешать первому
         self.slot = slot
+        self.in_window = in_window  # картинку показывает окно Takeone (UxPlay пересылает видео по RTP)
+        self.rtp = None             # приёмник картинки (airplay_rtp.RtpH264Receiver)
         self.p = None
         self.tmpdir = None
         self.files = {}          # путь -> момент (time.time()), соответствующий t=0 файла
@@ -534,14 +595,15 @@ class AirPlayEngine:
         args = ["-n", self.name, "-nh", "-mp4", os.path.join(self.tmpdir, "session")]
         if self.port:
             args += ["-p", str(self.port)]
-        wrapped = mac_uxplay_app(ux)
-        for exe in ([wrapped, ux] if wrapped != ux else [ux]):
-            self._logf = open(self.log, "wb")
-            self.p = popen([exe, *args], stdout=self._logf, stderr=subprocess.STDOUT, env=uxplay_env(ux))
-            time.sleep(2.5)
-            if self.p.poll() is None:
-                break
-            self._logf.close()  # копия в «Takeone Wi-Fi.app» не запустилась — пробуем исходный uxplay
+        cleanup_old_uxplay()
+        if self.in_window:  # своего окна у UxPlay нет: видео пересылается в окно Takeone
+            import airplay_rtp
+            port = airplay_rtp.free_udp_port(5600 + 20 * self.slot)
+            self.rtp = airplay_rtp.RtpH264Receiver(port)
+            args += ["-vrtp", f"config-interval=1 ! udpsink host=127.0.0.1 port={port}"]
+        self._logf = open(self.log, "wb")
+        self.p = popen([ux, *args], stdout=self._logf, stderr=subprocess.STDOUT, env=uxplay_env(ux))
+        time.sleep(2.5)
         if self.p.poll() is not None:
             raise RuntimeError("AirPlay-приёмник не запустился.\n\n" + tail(self.log) +
                                "\n\nНа macOS отключите «Приёмник AirPlay» в Настройки → Основные → "
@@ -602,11 +664,11 @@ class AirPlayEngine:
         self.pause()
         time.sleep(2.5)  # UxPlay сбрасывает фрагменты раз в 2 с — ждём последний
 
-    def _pieces(self, fill=False):
+    def _pieces(self, fill=False, intervals=None):
         """Куски видео внутри интервалов записи. fill=True (общая запись): там, где iPhone не транслировал
         (подключился позже, отключался), — чёрные вставки, чтобы видео шло в такт с остальными экранами."""
         pieces = []
-        for a, b in self.intervals:
+        for a, b in (intervals if intervals is not None else self.intervals):
             cur = a
             for f, t0 in sorted(self.files.items(), key=lambda x: x[1]):
                 if ".H26" not in os.path.basename(f):
@@ -627,8 +689,8 @@ class AirPlayEngine:
             return []
         return pieces
 
-    def save(self, dest, fill=False):
-        pieces = self._pieces(fill)
+    def save(self, dest, fill=False, intervals=None):
+        pieces = self._pieces(fill, intervals)
         if not pieces:
             raise RuntimeError("пока шла запись, iPhone не транслировал экран. Включите на iPhone «Повтор экрана» "
                                f"→ «{self.name}» до нажатия «Запись».")
@@ -686,6 +748,9 @@ class AirPlayEngine:
         self._mon_stop.set()
         stop_proc(self.p)
         self.p = None
+        if self.rtp is not None:
+            self.rtp.close()
+            self.rtp = None
         try:
             self._logf.close()
         except Exception:
@@ -739,7 +804,8 @@ class ExtDevice:
             self.engine = IOSEngine(dev["uid"])
         else:
             slot = dev["slot"]
-            self.engine = AirPlayEngine(ap_receiver_name(app.ap_name.get(), slot), AP_PORTS.get(slot), slot)
+            self.engine = AirPlayEngine(ap_receiver_name(app.ap_name.get(), slot), AP_PORTS.get(slot), slot,
+                                        in_window=bool(app.ap_window.get()))
         self.state = "idle"      # idle | recording | paused | saving (когда пишет сам по себе)
         self.elapsed, self.since = 0.0, None
         self.ext_error = None
@@ -796,7 +862,9 @@ class ExtDevice:
             return self.base_title, "по кабелю · окно iPhone/iPad открыто", ("live", "В окне")
         name = self.engine.name
         if self.engine.client_connected():
-            return (self.engine.client_name() or "iPhone по Wi-Fi"), f"по Wi-Fi · через «{name}»", ("live", "В окне")
+            client = self.engine.client_name()
+            return ((f"{client} · по Wi-Fi" if client else f"iPhone по Wi-Fi · «{name}»"),
+                    f"через приёмник «{name}» · окно открыто", ("live", "В окне"))
         return f"iPhone по Wi-Fi · «{name}»", f"Включите на iPhone: Повтор экрана → «{name}»", ("wait", "Ждёт iPhone")
 
     # --- для общей записи (RecordGroup)
@@ -906,6 +974,18 @@ class ExtDevice:
     def pid(self):
         return getattr(self.engine.p, "pid", None)
 
+    @property
+    def ext_replay(self):
+        """«Последние N секунд» умеет только iPhone по Wi-Fi (у iPhone по кабелю нет записи вне «● Запись»)."""
+        if self.kind != "airplay":
+            raise AttributeError("ext_replay")
+        return self._ext_replay
+
+    def _ext_replay(self, tmp, a, b):
+        path = os.path.join(tmp, f"airplay_replay_{self.engine.slot}.mp4")
+        self.engine.save(path, fill=True, intervals=[(a, b)])
+        return path, probe_size(path)
+
     def show_window(self):
         if self.kind == "ios":
             self.engine.show()
@@ -1007,14 +1087,22 @@ class ExtPanel(tk.Toplevel):
     def __init__(self, app, x, index=0):
         super().__init__(app.root, bg=C["panel"])
         self.app, self.x, self.index = app, x, index
-        self.title(x.label)
+        # iPhone по кабелю: кнопки записи — прямо в его окне, отдельный пульт не нужен
+        self.embedded = x.kind == "ios" and hasattr(x.engine, "send_state")
+        if self.embedded:
+            self.withdraw()
+        # iPhone по Wi-Fi с картинкой в Takeone: это уже не пульт, а окно трансляции, как у Android
+        self.rx = getattr(x.engine, "rtp", None) if x.kind == "airplay" else None
+        self.video = self.rx is not None
+        self.title(f"{x.label} — {APP}" if self.video else "Пульт записи iPhone")
         self.resizable(False, False)
-        try:
-            self.attributes("-topmost", True)
-            if IS_WIN:
-                self.attributes("-toolwindow", True)
-        except tk.TclError:
-            pass
+        if not self.video:
+            try:
+                self.attributes("-topmost", True)
+                if IS_WIN:
+                    self.attributes("-toolwindow", True)
+            except tk.TclError:
+                pass
         self.protocol("WM_DELETE_WINDOW", self._close)
         bar = C["panel"]
         box = tk.Frame(self, bg=bar, padx=10, pady=8)
@@ -1027,22 +1115,132 @@ class ExtPanel(tk.Toplevel):
         self.b_stop.pack(side="left", padx=(4, 0))
         self.b_close = ui.IconButton(box, "close", self._close, "Закрыть трансляцию", bg=bar)
         self.b_close.pack(side="right", padx=(10, 0))
+        self.b_mode = ui.IconButton(box, "phones", self._mode_click, "", bg=bar)  # все вместе / только этот
+        self.b_replay = None
+        if x.kind == "airplay":  # «последние N секунд» (UxPlay и так пишет весь сеанс)
+            self.b_replay = ui.IconButton(box, "history", self._replay, "", bg=bar)
+            self.b_replay.pack(side="right", padx=(6, 0))
+        self.b_shot = None
+        if self.video:
+            self.b_shot = ui.IconButton(box, "camera", self.screenshot, "Скриншот  (Ctrl+Shift+S)", bg=bar)
+            self.b_shot.pack(side="right", padx=(6, 0))
         self.name = ui.label(box, "", 12, C["text2"])
-        self.name.pack(side="left", padx=(12, 0))
+        if not self.video:
+            self.name.pack(side="left", padx=(12, 0))
         self.name.bind("<ButtonRelease-1>", lambda e: self.x.show_window())  # клик по имени — показать окно
-        for mod in ("Control", "Command") if IS_MAC else ("Control",):
-            try:
-                self.bind(f"<{mod}-r>", lambda e: self._pill())
-                self.bind(f"<{mod}-p>", lambda e: self._pause())
-                self.bind(f"<{mod}-s>", lambda e: self._stop())
-            except tk.TclError:
-                pass
+        self.bind("<KeyPress>", self._key)
         self._rect = None
         self._placed = False
         self._n = 0
+        self.sized_for = None
+        if self.video:
+            self._build_video(bar)
         self.update_state()
+        if self.video:
+            self._fit((886, 1920))  # пока iPhone не подключился — размер как у типичного iPhone
+            self._render()
+            return
         self.withdraw()  # покажем, когда поставим на место
-        self.after(50, self.follow)
+        if not self.embedded:
+            self.after(50, self.follow)
+
+    # --- окно с картинкой iPhone по Wi-Fi
+    WAIT_TEXT = ("Ждёт iPhone\n\nНа iPhone: Пункт управления → Повтор экрана → «{name}»\n\n"
+                 "iPhone и этот компьютер — в одной сети Wi-Fi")
+
+    def _build_video(self, bar):
+        tk.Frame(self, bg=C["line"], height=1).pack(fill="x")
+        self.cv = tk.Canvas(self, bg=C["video"], highlightthickness=0, bd=0, width=360, height=640)
+        self.cv.pack(fill="both", expand=True)
+        self.img_item = self.cv.create_image(180, 320, anchor="center")
+        self.msg_item = self.cv.create_text(180, 320, text="", fill=C["muted"], font=ui.font(14), justify="center",
+                                            width=300)
+        self._photo = None
+        self._seq = 0
+        self.layout = self.app.android_layout
+        self.layout.add(self)
+        self.bind("<Destroy>", self._on_destroy, add="+")
+
+    def _on_destroy(self, e):
+        if e.widget is self and self.video:
+            self.layout.remove(self)
+
+    def _fit(self, size):
+        """Размер окна под картинку iPhone: как у окон Android (доля свободной высоты экрана)."""
+        import android_view
+        vw, vh = size
+        self.update_idletasks()
+        ax, ay, aw, ah = android_view.work_area(self)
+        n = max(1, len(self.layout.windows))
+        frac = WIN_SIZES.get(self.app.win_size.get(), 1.0)
+        bar_h = self.winfo_reqheight() - int(self.cv.cget("height")) or 56
+        max_vh = int((ah - android_view.TITLE_H - 10) * frac) - bar_h - 2
+        max_vw = int(aw * 0.96 / n) - 14
+        k = min(max_vh / vh, max_vw / vw)
+        iw, ih = max(2, int(vw * k)), max(2, int(vh * k))
+        cw = max(iw, 360)  # уже нельзя: не влезут кнопки
+        self.cv.configure(width=cw, height=ih)
+        self.cv.coords(self.img_item, cw / 2, ih / 2)
+        self.cv.coords(self.msg_item, cw / 2, ih / 2)
+        self.cv.itemconfigure(self.msg_item, width=cw - 40)
+        self.rx.target = (iw, ih)
+        first = self.sized_for is None
+        self.sized_for = size
+        if first:
+            self.after(60, self.layout.arrange)
+
+    def _render(self):
+        """Показ картинки: ~50 раз в секунду берём последний кадр от приёмника."""
+        if not self.video or self.rx is None:
+            return
+        try:
+            if not self.winfo_exists():
+                return
+        except tk.TclError:
+            return
+        img, seq, size = self.rx.latest()
+        if size and size != self.sized_for and seq:
+            self._fit(size)
+        if seq != self._seq and img is not None:
+            self._seq = seq
+            from PIL import ImageTk
+            if (img.width, img.height) == tuple(self.rx.target or ()):
+                self._photo = ImageTk.PhotoImage(img, master=self.cv)
+                self.cv.itemconfigure(self.img_item, image=self._photo)
+        if not seq:
+            msg = self.WAIT_TEXT.format(name=self.x.engine.name)
+        elif time.monotonic() - self.rx.last_frame > 10 and not self.x.engine.client_connected():
+            msg = "iPhone перестал транслировать.\n\nВключите снова: Пункт управления → Повтор экрана → " \
+                  f"«{self.x.engine.name}»"
+        else:
+            msg = ""
+        if self.cv.itemcget(self.msg_item, "text") != msg:
+            self.cv.itemconfigure(self.msg_item, text=msg)
+        self.after(20, self._render)
+
+    def screenshot(self):
+        if not self.video:
+            return
+        img = self.rx.snapshot()
+        if img is None:
+            self.app.status.set("Скриншот: картинки с iPhone пока нет")
+            return
+        folder = default_shots_dir()
+        os.makedirs(folder, exist_ok=True)
+        stamp = datetime.datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
+        name = "".join(ch if ch.isalnum() or ch in "-" else "_" for ch in self.x.label).strip("_")[:30] or "iPhone"
+        path = os.path.join(folder, f"{APP}_{name}_{stamp}.png")
+        img.save(path)
+        self.app.status.set(f"Скриншот сохранён: {os.path.basename(path)}")
+
+    def _replay(self):
+        """«Последние N секунд»: при общей записи — все устройства вместе, иначе — только этот iPhone."""
+        if self._together() and self.app.shared is not None:
+            self.app.shared.save_replay(parent=self)
+        else:
+            g = self.app._new_group()
+            g.extras = [self.x]
+            g.save_replay(parent=self)
 
     # кто управляет записью: при «Общей записи» — общая группа (все устройства сразу), иначе — само устройство
     def _together(self):
@@ -1079,6 +1277,22 @@ class ExtPanel(tk.Toplevel):
     def _close(self):
         self.app.close_ext(self.x.id, parent=self)
 
+    def _mode_click(self):
+        if not self.app._rec_active():
+            self.app.toggle_together()
+            self.update_state()
+
+    def _key(self, e):
+        letter = ui.shortcut(e)
+        if letter == "s" and e.state & 0x1:
+            letter = "S"
+        act = {"r": self._pill, "p": self._pause, "s": self._stop, "S": self.screenshot,
+               "l": self._replay if self.b_replay else None}.get(letter)
+        if act:
+            act()
+            return "break"
+        return None
+
     def update_state(self):
         c = self._ctl()
         s = c.state if c is not None else "idle"
@@ -1101,12 +1315,47 @@ class ExtPanel(tk.Toplevel):
                          "Продолжить  (Ctrl+P)" if s == "paused" else "Пауза  (Ctrl+P)")
         self.b_stop.set(enabled=active, tone="raised" if active else "")
         self.b_close.set(enabled=not self.app._rec_active())
+        n, together, rec = self.app.mode_state()
+        if n < 2:
+            if self.b_mode.winfo_ismapped():
+                self.b_mode.pack_forget()
+        else:
+            if not self.b_mode.winfo_ismapped():
+                self.b_mode.pack(side="right", padx=(6, 0), after=self.b_close)
+            tip = (f"Сейчас: все {n} — в одно видео. Нажмите, чтобы записывать только этот iPhone" if together else
+                   f"Сейчас: только этот iPhone. Нажмите, чтобы записывать все {n} в одно видео")
+            self.b_mode.set("phones" if together else "phone", not rec,
+                            tip + (" (после остановки записи)" if rec else ""), tone="raised" if together else "")
         label = self.x.label if self.x.kind == "ios" or self.x.ready() else f"Ждёт iPhone · «{self.x.engine.name}»"
         if self.name.cget("text") != label:
             self.name.configure(text=label)
-            self.title(label)
+            if self.video:
+                self.title(f"{label} — {APP}")
+        if self.b_replay is not None:
+            sec = self.app.replay_sec.get()
+            self.b_replay.set(enabled=True, tip=f"Сохранить последние {sec} с — даже если запись не включали  "
+                                                "(Ctrl+L)")
+        if self.embedded:  # то же — кнопкам в окне iPhone
+            if s == "recording":
+                title, en = f"● {ui.fmt_hms(t)}", True
+            elif s == "paused":
+                title, en = f"❚❚ {ui.fmt_hms(t)}", True
+            elif s == "saving":
+                title, en = "Сохранение…", False
+            else:
+                n = len(self.app._open_ids()) if self._together() else 1
+                title = f"● Запись ×{n}" if n > 1 else "● Запись"
+                en = (any(k.ready() for k in self.app._controllers()) if self._together() else self.x.ready())
+            self.x.engine.send_state(s, en, title)
+            for ev in self.x.engine.pop_ui():  # нажатия кнопок в окне iPhone
+                {"record": self._pill, "pause": self._pause, "stop": self._stop}.get(ev, lambda: None)()
 
     def follow(self):
+        if self.embedded or self.video:
+            return
+        self._follow()
+
+    def _follow(self):
         """Держаться у окна трансляции: под ним, справа или слева — где помещается."""
         self._n += 1
         r = window_rect(self.x.pid())
@@ -1190,20 +1439,18 @@ class App:
         self.together = tk.BooleanVar(value=cfg.get("together", True))
         self.sharp = tk.BooleanVar(value=cfg.get("sharp", True))
         self.ap_name = tk.StringVar(value=cfg.get("ap_name", "Takeone"))
-        self.ap_slots = max(1, min(AP_MAX, int(cfg.get("ap_slots", 1) or 1)))
+        # приёмник Wi-Fi при запуске всегда один: «Takeone 2/3» добавляются кнопкой «Ещё iPhone по Wi-Fi»
+        # и не запоминаются (иначе один iPhone выглядел в списке двумя строками)
+        self.ap_slots = 1
         self.limit_mb = tk.StringVar(value=cfg.get("limit_mb", "50"))
         win_size = cfg.get("win_size", "Большой")
         self.win_size = tk.StringVar(value=win_size if win_size in WIN_SIZES else "Большой")
+        self.ap_window = tk.BooleanVar(value=bool(cfg.get("ap_window", True)))
+        rs = str(cfg.get("replay_sec", "30"))
+        self.replay_sec = tk.StringVar(value=rs if rs in ("15", "30", "60") else "30")
         self.more_open = bool(cfg.get("more_open", False))
 
         self._build_ui()
-        for mod in ("Control", "Command") if IS_MAC else ("Control",):
-            try:
-                root.bind(f"<{mod}-r>", lambda e: self.start_rec())
-                root.bind(f"<{mod}-p>", lambda e: self.toggle_pause())
-                root.bind(f"<{mod}-s>", lambda e: self.stop_rec())
-            except tk.TclError:
-                pass
         root.protocol("WM_DELETE_WINDOW", self.on_close)
         if IS_MAC:
             # клик по иконке в Dock возвращает свёрнутое главное окно
@@ -1211,26 +1458,92 @@ class App:
                 root.createcommand("::tk::mac::ReopenApplication", self.show_main)
             except tk.TclError:
                 pass
-        root.bind("<KeyPress>", lambda e: self.editor.key(e) if self.platform.get() == "Edit" else None)
+            self._build_menu()
+            try:  # Cmd+Q и «Завершить» в меню — как закрытие главного окна (с вопросом, если идёт запись)
+                root.createcommand("::tk::mac::Quit", self.on_close)
+            except tk.TclError:
+                pass
+        root.bind("<KeyPress>", self._key)
 
         self._layout()
         self._restore_geometry(cfg.get("geom"))
         self.update_buttons()
         self.refresh()
+        self._usb_pending = False
+        threading.Thread(target=self._usb_watch, daemon=True).start()
         self.tick()
 
+    def _key(self, e):
+        """Клавиши главного окна. Cmd/Ctrl+R/P/S — запись (работают на любой раскладке)."""
+        letter = ui.shortcut(e)
+        if letter in ("r", "p", "s") and not isinstance(e.widget, tk.Entry):
+            {"r": self.start_rec, "p": self.toggle_pause, "s": self.stop_rec}[letter]()
+            return "break"
+        if self.platform.get() == "Edit":
+            return self.editor.key(e)
+        return None
+
     def show_main(self):
-        """Клик по иконке Takeone в Dock: вернуть главное окно и все свёрнутые окна трансляций."""
-        for w in list(self.android_wins):
-            try:
-                if w.winfo_exists() and w.state() == "iconic":
-                    w.deiconify()
-            except tk.TclError:
-                pass
+        """Клик по иконке Takeone в Dock. Свёрнуты окна телефонов — вернуть их (главное окно не
+        выдвигать поверх). Свёрнуто главное окно или трансляций нет — вернуть главное."""
+        phones = self.show_all_phones(only_minimized=True)
         r = self.root
         try:
-            if r.state() in ("iconic", "withdrawn"):
+            if r.state() in ("iconic", "withdrawn") or not phones:
                 r.deiconify()
+                r.lift()
+                r.focus_force()
+        except tk.TclError:
+            pass
+
+    def show_all_phones(self, only_minimized=False):
+        """Вернуть на экран окна трансляций (и пульты iPhone). Возвращает, сколько окон вернули."""
+        n = 0
+        for w in list(self.android_wins):
+            try:
+                if not w.winfo_exists():
+                    continue
+                if only_minimized and w.state() not in ("iconic", "withdrawn"):
+                    continue
+                w.bring_front()
+                n += 1
+            except tk.TclError:
+                pass
+        for uid, x in list(self.ext.items()):
+            p = self.panels.get(uid)
+            try:
+                if p is not None and p.state() == "iconic":
+                    p.deiconify()
+            except tk.TclError:
+                pass
+            if not only_minimized:
+                x.show_window()
+                n += 1
+        return n
+
+    def _build_menu(self):
+        """macOS: меню «Окно» в строке меню — список всех окон Takeone (система ведёт его сама,
+        он же появляется в меню иконки в Dock) и «Показать все трансляции»."""
+        if not IS_MAC:
+            return
+        try:
+            bar = tk.Menu(self.root)
+            win = tk.Menu(bar, name="window")
+            bar.add_cascade(menu=win, label="Окно")
+            win.add_command(label="Показать все трансляции", accelerator="Command-Shift-A",
+                            command=self.show_all_phones)
+            win.add_command(label="Главное окно Takeone", command=self.show_main_window)
+            win.add_separator()
+            self.root.config(menu=bar)
+            self.root.bind_all("<Command-Shift-A>", lambda e: self.show_all_phones())
+            self.root.bind_all("<Command-Shift-a>", lambda e: self.show_all_phones())
+        except tk.TclError:
+            pass
+
+    def show_main_window(self):
+        r = self.root
+        try:
+            r.deiconify()
             r.lift()
             r.focus_force()
         except tk.TclError:
@@ -1243,7 +1556,17 @@ class App:
                 w.bring_front()
                 return True
         if uid in self.ext:
-            self.ext[uid].show_window()
+            p = self.panels.get(uid)
+            if p is not None and p.video:  # iPhone по Wi-Fi в окне Takeone
+                try:
+                    if p.state() in ("iconic", "withdrawn"):
+                        p.deiconify()
+                    p.lift()
+                    p.focus_force()
+                except tk.TclError:
+                    pass
+            else:
+                self.ext[uid].show_window()
             return True
         return False
 
@@ -1329,6 +1652,10 @@ class App:
         ui.label(mo, "Размер окна телефона", 12, C["text2"]).pack(anchor="w", pady=(16, 6))
         self.seg_size = ui.Segmented(mo, [(k, k) for k in WIN_SIZES], self.win_size, height=36, radius=9)
         self.seg_size.pack(fill="x")
+        ui.label(mo, "«Последние секунды» — сколько сохранять (кнопка внизу окна телефона, Cmd/Ctrl+L)", 12,
+                 C["text2"]).pack(anchor="w", pady=(16, 6))
+        ui.Segmented(mo, [("15", "15 с"), ("30", "30 с"), ("60", "60 с")], self.replay_sec, self._replay_changed,
+                     height=36, radius=9).pack(fill="x")
         self.tg_audio, _ = self._toggle_row(mo, "Звук телефона", "Android 11+. Пока включён, динамик телефона молчит",
                                             self.audio, None)
         self.tg_sharp = None
@@ -1336,6 +1663,9 @@ class App:
             self.tg_sharp, _ = self._toggle_row(mo, "Чёткая картинка (Retina)",
                                                 "Видео Android через видеочип Mac — резко и плавно", self.sharp,
                                                 self.save_settings)
+        self._toggle_row(mo, "iPhone по Wi-Fi — в окне Takeone",
+                         "Кнопки записи прямо в окне, как у Android. Выключите, если картинки нет: "
+                         "тогда её покажет окно UxPlay с отдельным пультом", self.ap_window, self.save_settings)
         ui.label(mo, "Имя приёмника для iPhone по Wi-Fi", 12, C["text2"]).pack(anchor="w", pady=(16, 6))
         self.f_ap = ui.Field(mo, self.ap_name, width=240)
         self.f_ap.pack(anchor="w")
@@ -1457,7 +1787,7 @@ class App:
                 ui.label(box, "Ищу телефоны…", 13, C["text2"]).pack(anchor="w")
             else:
                 ui.label(box, "Android-телефоны не найдены", 13, weight="semibold").pack(anchor="w")
-                ui.label(box, "Подключите кабелем, включите «Отладку по USB» и нажмите «Обновить».", 12,
+                ui.label(box, "Подключите кабелем и включите «Отладку по USB» — телефон появится сам.", 12,
                          C["muted"]).pack(anchor="w", pady=(2, 0))
         for i, d in enumerate(self.devices()):
             uid = d["id"]
@@ -1485,7 +1815,7 @@ class App:
         if row.uid in self._open_ids():  # устройство уже в окне — показать это окно
             self.show_device(row.uid)
             return
-        if self.busy or self._rec_active():
+        if self.busy or any(c.state == "saving" for c in self._controllers()):
             return
         if row.uid in self.selected:
             self.selected.remove(row.uid)
@@ -1535,6 +1865,34 @@ class App:
                 self.root.after(0, lambda: self._ios_found(res))
         threading.Thread(target=work, daemon=True).start()
 
+    def _usb_watch(self):
+        """Подключили или отключили телефон кабелем — список обновится сам, без кнопки «Обновить»."""
+        adb = tool("adb")
+        last = usb_signature(adb)
+        while True:
+            time.sleep(2)
+            sig = usb_signature(adb)
+            if sig != last:
+                last = sig
+                try:
+                    self.root.after(0, self._usb_changed)
+                    if IS_MAC:  # новый iPhone видно не сразу (пока не нажали «Доверять») — ещё раз позже
+                        self.root.after(7000, self._usb_changed)
+                except (RuntimeError, tk.TclError):
+                    return  # окно закрыто
+
+    def _usb_changed(self):
+        if self.busy or self.searching:
+            if not self._usb_pending:  # идёт поиск — повторить, когда закончится
+                self._usb_pending = True
+                self.root.after(1500, self._usb_retry)
+            return
+        self.refresh()
+
+    def _usb_retry(self):
+        self._usb_pending = False
+        self._usb_changed()
+
     def _android_found(self, res):
         if not IS_MAC:
             self.searching = False
@@ -1566,9 +1924,22 @@ class App:
         self.update_buttons()
 
     # --- группы записи
+    def _replay_changed(self):
+        """Длительность «последних секунд» поменяли — сразу во всех открытых окнах."""
+        sec = int(self.replay_sec.get())
+        for g in self._groups() + ([self.shared] if self.shared is not None else []):
+            g.replay_sec = sec
+        for w in self.android_wins:
+            w.replay.seconds = sec
+            w.b_replay.set(text=f"{sec} с")
+        for p in self.panels.values():
+            p.update_state()
+        self.save_settings()
+
     def _new_group(self):
         import android_view
         g = android_view.RecordGroup(tool("ffmpeg"), default_video_dir(), None, self.limit(), APP)
+        g.replay_sec = int(self.replay_sec.get())
         g.dialog_parent = self.root
         g.on_done = lambda msg, folder: (self.status.set(msg), self.update_buttons())
         return g
@@ -1595,7 +1966,7 @@ class App:
         if self.together.get():
             if self.shared is None:
                 self.shared = self._new_group()
-            self.shared.extras = list(self.ext.values())
+            self.shared.set_extras(list(self.ext.values()))  # новые во время записи присоединяются к ней
         elif self.shared is not None:
             self.shared.extras = []
 
@@ -1614,13 +1985,24 @@ class App:
         self.save_settings()
         self.update_buttons()
 
+    def mode_state(self):
+        """Для кнопки «все вместе / только этот» в окнах: (сколько открыто, вместе?, идёт запись?)."""
+        return len(self.android_wins) + len(self.ext), bool(self.together.get()), self._rec_active()
+
+    def toggle_together(self):
+        """То же, что переключатель «Общая запись телефонов», — из окна трансляции."""
+        if self._rec_active():
+            return
+        self.together.set(not self.together.get())
+        self._together_changed()
+
     # --- открыть трансляции
     def open_devices(self):
         """Открывает окна отмеченных устройств. Если трансляция уже идёт — добавляет новые к ней."""
         if self.busy:
             return
-        if self._rec_active():
-            messagebox.showinfo(APP, "Сейчас идёт запись. Остановите её — после этого можно добавить устройство.")
+        if any(c.state == "saving" for c in self._controllers()):
+            messagebox.showinfo(APP, "Сейчас сохраняется видео. Подождите немного — потом можно добавить устройство.")
             return
         live = self._open_ids()
         devs = {d["id"]: d for d in self.devices()}
@@ -1654,6 +2036,8 @@ class App:
                      for d in android]
         self.save_settings()
 
+        camera = []  # iPhone по кабелю, которым macOS не дала доступ к камере: (название, статус)
+
         def start_all():
             errors = []
             ok_links = []
@@ -1668,6 +2052,9 @@ class App:
                 try:
                     x.connect()
                     ok_ext.append(x)
+                except CameraDenied as e:
+                    camera.append((x.base_title, e.status))
+                    x.close()
                 except Exception as e:  # noqa
                     errors.append(f"{x.base_title}: {str(e).splitlines()[0][:300]}")
                     x.close()
@@ -1676,17 +2063,20 @@ class App:
         def done(res):
             ok_links, ok_ext, errors = res
             import android_view
+            if self.android_layout is None or not self._phone_windows():
+                self.android_layout = android_view.WindowLayout()  # окна телефонов (и iPhone по Wi-Fi) — рядом
+            self.android_layout.arranged = False
             if ok_links:
-                if self.android_layout is None or not self.android_wins:
-                    self.android_layout = android_view.WindowLayout()
                 if self.together.get() and self.shared is None:
                     self.shared = self._new_group()
-                frac = WIN_SIZES.get(self.win_size.get(), 0.86)
+                frac = WIN_SIZES.get(self.win_size.get(), 1.0)
                 for ln in ok_links:
                     group = self.shared if self.together.get() else self._new_group()
-                    self.android_wins.append(android_view.DeviceWindow(
+                    w = android_view.DeviceWindow(
                         self.root, ln, group, default_shots_dir(), self._android_closed, frac, APP,
-                        layout=self.android_layout, sharp=self.sharp.get()))
+                        layout=self.android_layout, sharp=self.sharp.get())
+                    w.mode_hook = (self.mode_state, self.toggle_together)
+                    self.android_wins.append(w)
                 self.android_layout.arranged = False
                 for w in self.android_wins:
                     if w.dev_size:
@@ -1703,17 +2093,39 @@ class App:
             self._render_rows()
             if errors:
                 messagebox.showerror(APP, "Не все устройства подключились:\n\n" + "\n\n".join(errors))
+            if camera:
+                self._camera_denied(camera)
 
         n = len(chosen)
         self.bg(start_all, done, None, f"Подключаю {n} {ui.plural(n, 'устройство', 'устройства', 'устройств')}…")
+
+    def _camera_denied(self, items):
+        names = ", ".join(t for t, _ in items)
+        status = items[0][1]
+        text = f"{names}: не открылся.\n\n{CameraDenied.TEXT.get(status, CameraDenied.TEXT['denied'])}"
+        manual = ("\n\nВручную: Системные настройки → Конфиденциальность и безопасность → Камера → "
+                  "включите Takeone (если он уже включён — выключите и включите снова), затем перезапустите Takeone.")
+        if status == "restricted" or not mac_bundle_id():
+            messagebox.showerror(APP, text + ("" if status == "restricted" else manual))
+            return
+        if messagebox.askyesno(APP, text + "\n\nСбросить разрешение и попробовать снова? macOS заново спросит "
+                                           "про доступ к камере — нажмите «Разрешить»." + manual, icon="warning"):
+            if not reset_camera_access():
+                messagebox.showerror(APP, "Не получилось сбросить разрешение." + manual)
+                return
+            self.root.after(400, self.open_devices)  # iPhone остался отмеченным — откроется только он
 
     def _android_closed(self, win):
         if win in self.android_wins:
             self.android_wins.remove(win)
         self._after_close()
 
+    def _phone_windows(self):
+        """Открытые окна с картинкой: Android и iPhone по Wi-Fi в окне Takeone."""
+        return list(self.android_wins) + [p for p in self.panels.values() if getattr(p, "video", False)]
+
     def _after_close(self):
-        if not self.android_wins:
+        if not self._phone_windows():
             self.android_layout = None
         if not self.android_wins and not self.ext:
             self.shared = None
@@ -1831,6 +2243,7 @@ class App:
         plat = self.platform.get()
         live = self._open_ids()
         rec = self._rec_active()
+        saving = any(c.state == "saving" for c in self._controllers())  # пока сохраняется — не добавлять
         self.tabs.set_enabled(True)
         self.tabs.set_disabled({})
         if plat == "Edit":
@@ -1838,7 +2251,7 @@ class App:
             return
         self.btn_refresh.set(enabled=not b and not self.searching)
         for r in self.rows:
-            r.set(enabled=not b and not rec and r.ready)
+            r.set(enabled=not b and not saving and r.ready)
         for f in (self.f_size, self.f_rate, self.f_ap):
             f.set_enabled(not b)
         self.f_limit.set_enabled(not rec)
@@ -1847,7 +2260,7 @@ class App:
         self.tg_together.set_enabled(not b and not rec)
         if self.tg_sharp:
             self.tg_sharp.set_enabled(not b)
-        self.btn_more_ap.set(enabled=self.ap_slots < AP_MAX and not rec)
+        self.btn_more_ap.set(enabled=self.ap_slots < AP_MAX and not saving)
         if self.ap_slots > 1:
             if not self.btn_less_ap.winfo_ismapped():
                 self.btn_less_ap.pack(side="left", padx=(6, 0), before=self.ap_note)
@@ -1860,9 +2273,18 @@ class App:
         n, k = len(sel), len(live)
         many = "запись пойдёт в одно видео без звука." if self.together.get() else "у каждого — свой файл со звуком."
         if live:
-            hint = ("Идёт запись — добавить устройство можно после её остановки." if rec else
-                    f"Открыто: {k}. Отметьте ещё устройство, чтобы добавить его." if n == 0 else
-                    f"Добавится {n} — всего станет {k + n}, {many}")
+            if saving:
+                hint = "Сохраняется видео — добавить устройство можно, когда сохранение закончится."
+            elif n == 0:
+                hint = (f"Открыто: {k}. Можно добавить ещё устройство — даже во время записи или паузы."
+                        if rec else f"Открыто: {k}. Отметьте ещё устройство, чтобы добавить его.")
+            elif rec and self.together.get():
+                hint = (f"Добавится {n} — присоединится к идущей записи с этого момента: до него на его месте "
+                        "в видео будет чёрный экран. Общая запись — без звука.")
+            elif rec:
+                hint = f"Добавится {n} — запись у него своя: «● Запись» в его окне."
+            else:
+                hint = f"Добавится {n} — всего станет {k + n}, {many}"
         else:
             hint = ("Отметьте устройства, которые нужно показать и записать." if n == 0 else
                     "Окно откроется с панелью записи." if n == 1 else
@@ -1871,22 +2293,31 @@ class App:
             hint += " iPhone по Wi-Fi появится, когда вы включите на нём «Повтор экрана»."
         self.dev_hint.configure(text=hint)
 
-        for w in (self.btn_main, self.recbar, self.status_lbl):
-            w.pack_forget()
+        layout = ("live", bool(n)) if live else ("idle",)
+        if layout != getattr(self, "_foot_layout", None):  # перекладываем, только когда вид поменялся
+            self._foot_layout = layout
+            for w in (self.btn_main, self.recbar, self.status_lbl):
+                w.pack_forget()
+            if live:
+                self.recbar.pack(fill="x")
+                if n:
+                    self.btn_main.pack(fill="x", pady=(8, 0))
+            else:
+                self.btn_main.pack(fill="x")
+            self.status_lbl.pack(fill="x", pady=(10, 0))
         if live:
-            self.recbar.pack(fill="x")
             self._update_bar()
             if n:
-                self.btn_main.set(text=f"Добавить {n} {ui.plural(n, 'трансляцию', 'трансляции', 'трансляций')}",
-                                  enabled=not rec and not b)
-                self.btn_main.pack(fill="x", pady=(8, 0))
+                self.btn_main.set(text=(f"Добавить {n} в запись" if rec and self.together.get() else
+                                        f"Добавить {n} {ui.plural(n, 'трансляцию', 'трансляции', 'трансляций')}"),
+                                  enabled=not saving and not b)
         else:
             text = ("Открыть трансляцию" if n <= 1 else
                     f"Открыть {n} {ui.plural(n, 'трансляцию', 'трансляции', 'трансляций')}")
             self.btn_main.set(text=text, enabled=n > 0 and not b)
-            self.btn_main.pack(fill="x")
-        self.status_lbl.configure(text=self._status_text())
-        self.status_lbl.pack(fill="x", pady=(10, 0))
+        st = self._status_text()
+        if self.status_lbl.cget("text") != st:
+            self.status_lbl.configure(text=st)
 
     def _update_bar(self):
         cs = self._controllers()
@@ -1946,9 +2377,10 @@ class App:
     def save_settings(self):
         save_settings({"geom": self._geometry() or load_settings().get("geom"), "platform": self.platform.get(),
                        "max_size": self.max_size.get(), "bitrate": self.bitrate.get(), "audio": self.audio.get(),
-                       "ap_name": self.ap_name.get(), "ap_slots": self.ap_slots, "limit_mb": self.limit_mb.get(),
+                       "ap_name": self.ap_name.get(), "limit_mb": self.limit_mb.get(),
                        "win_size": self.win_size.get(), "together": self.together.get(),
-                       "sharp": self.sharp.get(), "more_open": self.more_open})
+                       "sharp": self.sharp.get(), "more_open": self.more_open,
+                       "replay_sec": self.replay_sec.get(), "ap_window": self.ap_window.get()})
 
     # --- таймер
     def tick(self):

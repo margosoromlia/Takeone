@@ -62,6 +62,9 @@ jobs:
           python-version: "3.12"
 
       - name: Build app and DMG
+        env:
+          MACOS_SIGN_P12: ${{ secrets.MACOS_SIGN_P12 }}
+          MACOS_SIGN_PASSWORD: ${{ secrets.MACOS_SIGN_PASSWORD }}
         run: bash packaging/build_macos.sh
 
       - uses: actions/upload-artifact@v6

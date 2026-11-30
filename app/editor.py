@@ -17,13 +17,14 @@ VIDEO_EXT = (".mp4", ".mov", ".mkv", ".m4v")
 MIN_PART = 0.2  # самый короткий кусок, который имеет смысл оставлять или вырезать, с
 
 
-def fmt_t(t):
+def fmt_t(t, prec=1):
     t = max(0.0, t)
     m, s = divmod(t, 60)
+    w = 3 + prec
     if m >= 60:
         h, m = divmod(m, 60)
-        return f"{int(h)}:{int(m):02d}:{s:04.1f}"
-    return f"{int(m):02d}:{s:04.1f}"
+        return f"{int(h)}:{int(m):02d}:{s:0{w}.{prec}f}"
+    return f"{int(m):02d}:{s:0{w}.{prec}f}"
 
 
 def merge(ranges):
@@ -254,10 +255,13 @@ def make_strip(path, n, tile_h, done):
 
 # --- шкала времени ---------------------------------------------------------------------------
 class Timeline(tk.Canvas):
-    """Шкала итогового видео: удалённые куски из неё исчезают (красная черта — место склейки).
-    Миниатюры кадров, белые ручки обрезки начала/конца, бегунок сверху.
-    Протянуть мышью по кадрам — выделить кусок; щелчок — перейти в это место."""
-    H, PAD, TY0, TY1 = 76, 10, 16, 64
+    """Шкала итогового видео — как в CapCut и iMovie.
+    Сверху линейка времени, под ней кадры. Белый бегунок с флажком показывает, где сейчас видео:
+    тянуть за него или щёлкнуть в любом месте шкалы. Белые штрихи — разрезы, красные — места,
+    где кусок удалён. Щелчок по кадрам выделяет кусок (жёлтая рамка).
+    Колесо — прокрутка шкалы, Ctrl/Cmd + колесо — масштаб."""
+    H, PAD, RY, TY0, TY1 = 108, 12, 24, 32, 96
+    STEPS = (0.1, 0.2, 0.5, 1, 2, 5, 10, 15, 30, 60, 120, 300, 600, 1800)
 
     def __init__(self, parent, ed):
         super().__init__(parent, height=self.H, width=400, bg=ui.bg_of(parent), highlightthickness=0, bd=0)
@@ -265,56 +269,108 @@ class Timeline(tk.Canvas):
         self.tiles = []          # [(время в исходнике, картинка)]
         self._imgs = []
         self._strip_key = self._strip = None
-        self.drag = None
-        self.press_x = self.press_t = None
+        self.drag = False
+        self.zoom, self.v0 = 1.0, 0.0   # масштаб и левый край видимой части (итоговое время)
         self.bind("<Configure>", lambda e: self.redraw())
         self.bind("<ButtonPress-1>", self._press)
         self.bind("<B1-Motion>", self._motion)
         self.bind("<ButtonRelease-1>", self._release)
         self.bind("<Motion>", self._hover)
+        self.bind("<MouseWheel>", self._wheel)
+        self.bind("<Shift-MouseWheel>", self._wheel)
+        self.bind("<Button-4>", self._wheel)
+        self.bind("<Button-5>", self._wheel)
 
-    # время на шкале — итоговое (без удалённых кусков)
+    # --- видимая часть шкалы (итоговое время, без удалённых кусков)
+    def span(self):
+        od = self.ed.out_dur() or 1.0
+        w = od / self.zoom
+        self.v0 = min(max(self.v0, 0.0), max(0.0, od - w))
+        return self.v0, self.v0 + w
+
     def x_of(self, o):
-        w = self.winfo_width()
-        d = self.ed.out_dur() or 1
-        return self.PAD + (w - 2 * self.PAD) * min(max(o, 0), d) / d
+        v0, v1 = self.span()
+        return self.PAD + (self.winfo_width() - 2 * self.PAD) * (o - v0) / max(1e-9, v1 - v0)
 
     def t_of(self, x):
-        w = self.winfo_width()
-        return min(max((x - self.PAD) / max(1, w - 2 * self.PAD), 0.0), 1.0) * (self.ed.out_dur() or 0)
+        v0, v1 = self.span()
+        o = v0 + (x - self.PAD) / max(1, self.winfo_width() - 2 * self.PAD) * (v1 - v0)
+        return min(max(o, 0.0), self.ed.out_dur() or 0.0)
 
-    def _veil(self, x0, x1, rgba):
+    def set_zoom(self, z, anchor=None):
+        """Масштаб шкалы; anchor — итоговое время, которое остаётся на месте (под мышью или бегунок)."""
+        od = self.ed.out_dur()
+        if not od:
+            return
+        z = min(max(z, 1.0), max(1.0, od / 0.5))  # не крупнее, чем полсекунды на всю ширину
+        if anchor is None:
+            anchor = self.ed.s2o(self.ed.pos)
+        ax = self.x_of(anchor)
+        self.zoom = z
+        self.v0 = anchor - (ax - self.PAD) / max(1, self.winfo_width() - 2 * self.PAD) * (od / z)
+        self.span()
+        self.ed.changed()
+
+    def follow(self, o):
+        """Бегунок ушёл за край видимой части — прокрутить к нему."""
+        if self.zoom <= 1.0:
+            return
+        v0, v1 = self.span()
+        if not (v0 + 0.03 * (v1 - v0) <= o <= v1 - 0.03 * (v1 - v0)):
+            self.v0 = o - 0.3 * (v1 - v0)
+            self.span()
+
+    def _veil(self, x0, x1, rgba, y0=None, y1=None):
         from PIL import Image, ImageTk
-        x0, x1 = int(round(x0)), int(round(x1))
+        y0 = self.TY0 if y0 is None else y0
+        y1 = self.TY1 if y1 is None else y1
+        x0, x1 = int(round(max(x0, 0))), int(round(min(x1, self.winfo_width())))
         if x1 - x0 < 1:
             return
-        img = ImageTk.PhotoImage(Image.new("RGBA", (x1 - x0, self.TY1 - self.TY0), rgba), master=self)
+        img = ImageTk.PhotoImage(Image.new("RGBA", (x1 - x0, y1 - y0), rgba), master=self)
         self._imgs.append(img)
-        self.create_image(x0, self.TY0, anchor="nw", image=img)
+        self.create_image(x0, y0, anchor="nw", image=img)
 
     def _strip_image(self, sw, th):
-        """Полоса миниатюр итогового видео: для каждого места берём ближайший кадр исходника."""
+        """Полоса кадров видимой части: для каждого места — ближайший кадр исходника."""
         from PIL import Image, ImageDraw
+        import bisect
         ed = self.ed
-        key = (sw, th, tuple(ed.cuts), len(self.tiles))
+        v0, v1 = self.span()
+        key = (sw, th, tuple(ed.cuts), len(self.tiles), round(v0, 3), round(v1, 3))
         if key == self._strip_key:
             return self._strip
         strip = Image.new("RGBA", (sw, th), (36, 38, 45, 255))
         if self.tiles:
             tw = max(8, self.tiles[0][1].width)
-            od = ed.out_dur() or 1
             times = [t for t, _ in self.tiles]
-            import bisect
             for i in range(int(sw / tw) + 1):
-                s = ed.o2s((i * tw + tw / 2) / sw * od)
-                j = min(range(max(0, bisect.bisect_left(times, s) - 1), min(len(times), bisect.bisect_left(times, s) + 1)),
-                        key=lambda k: abs(times[k] - s))
+                s = ed.o2s(v0 + (i * tw + tw / 2) / sw * (v1 - v0))
+                k = bisect.bisect_left(times, s)
+                j = min(range(max(0, k - 1), min(len(times), k + 1)), key=lambda q: abs(times[q] - s))
                 strip.paste(self.tiles[j][1], (i * tw, 0))
         mask = Image.new("L", strip.size, 0)
         ImageDraw.Draw(mask).rounded_rectangle((0, 0, sw - 1, th - 1), radius=8, fill=255)
         strip.putalpha(mask)
         self._strip_key, self._strip = key, strip
         return strip
+
+    def _ruler(self, x0, x1):
+        v0, v1 = self.span()
+        px = (x1 - x0) / max(1e-9, v1 - v0)  # точек на секунду
+        step = next((st for st in self.STEPS if st * px >= 64), self.STEPS[-1])
+        minor = step / (5 if str(step)[0] in "15" else 4)
+        t = int(v0 / minor) * minor
+        while t <= v1 + 1e-9:
+            x = self.x_of(t)
+            if x0 - 1 <= x <= x1 + 1:
+                major = abs(t / step - round(t / step)) < 1e-6
+                self.create_line(x, self.RY - (8 if major else 4), x, self.RY, fill=C["text2"] if major else C["line"])
+                if major and x < x1 - 34:
+                    m, sec = divmod(t, 60)
+                    lab = f"{int(m)}:{sec:04.1f}" if step < 1 else f"{int(m)}:{int(round(sec)):02d}"
+                    self.create_text(x + 3, self.RY - 9, text=lab, anchor="sw", fill=C["muted"], font=ui.font(10))
+            t += minor
 
     def redraw(self):
         from PIL import ImageTk
@@ -326,112 +382,94 @@ class Timeline(tk.Canvas):
             return
         x0, x1 = self.PAD, w - self.PAD
         th = self.TY1 - self.TY0
-        if ed.dur:
-            img = ImageTk.PhotoImage(self._strip_image(int(x1 - x0), th), master=self)
-            self._imgs.append(img)
-            self.create_image(x0, self.TY0, anchor="nw", image=img)
-        else:
+        if not ed.dur:
             ui.paint(self, x1 - x0, th, ui.box(0, 0, x1 - x0, th, 8, C["elev"]), tag="strip", x=x0, y=self.TY0,
                      clear=False)
             return
-        # обрезанные начало и конец
-        self._veil(x0, self.x_of(ed.s2o(ed.tin)), (10, 11, 14, 200))
-        self._veil(self.x_of(ed.s2o(ed.tout)), x1, (10, 11, 14, 200))
-        # места склейки (там были удалённые куски)
+        self._ruler(x0, x1)
+        img = ImageTk.PhotoImage(self._strip_image(int(x1 - x0), th), master=self)
+        self._imgs.append(img)
+        self.create_image(x0, self.TY0, anchor="nw", image=img)
+        # выделенный кусок — жёлтая рамка
+        if ed.selected:
+            xa = max(x0, self.x_of(ed.s2o(ed.selected[0])))
+            xb = min(x1, self.x_of(ed.s2o(ed.selected[1])))
+            if xb > xa:
+                self._veil(xa, xb, (245, 181, 71, 70))
+                self.create_rectangle(xa + 1, self.TY0 + 1, xb - 1, self.TY1 - 1, outline=C["amber_text"], width=3)
+        # разрезы — белые штрихи, места удалённых кусков — красные
+        for o in ed.split_marks():
+            x = self.x_of(o)
+            if x0 <= x <= x1:
+                self.create_line(x, self.TY0 - 2, x, self.TY1 + 2, fill="#FFFFFF", width=2, dash=(4, 2))
         for o in ed.joins():
             x = self.x_of(o)
-            self.create_line(x, self.TY0 - 3, x, self.TY1 + 3, fill=C["red"], width=2)
-        # выделение (жёлтое) и отмеченный к удалению кусок (красный)
-        sel = ed._sel(raw=True)
-        if sel:
-            xa, xb = self.x_of(sel[0]), self.x_of(sel[1])
-            self._veil(xa, xb, (245, 181, 71, 80))
-            for xx in (xa, xb):
-                self.create_line(xx, self.TY0 - 4, xx, self.TY1 + 4, fill=C["amber_text"], width=2)
-        if ed.marked:
-            xa, xb = self.x_of(ed.s2o(ed.marked[0])), self.x_of(ed.s2o(ed.marked[1]))
-            self._veil(xa, xb, (200, 54, 59, 170))
-            for xx in (xa, xb):
-                self.create_line(xx, self.TY0 - 4, xx, self.TY1 + 4, fill=C["red"], width=2)
-        # ручки начала и конца
-        for t in (ed.tin, ed.tout):
-            x = self.x_of(ed.s2o(t))
-            ui.paint(self, 10, th + 8, ui.box(0, 0, 10, th + 8, 3, C["light"])
-                     + [("line", [(3.5, th / 2 - 6), (3.5, th / 2 + 6)], C["on_light"], 1.2),
-                        ("line", [(6.5, th / 2 - 6), (6.5, th / 2 + 6)], C["on_light"], 1.2)],
-                     tag="handle", x=x - 5, y=self.TY0 - 4, clear=False)
-        # бегунок
+            if x0 <= x <= x1:
+                self.create_line(x, self.TY0 - 3, x, self.TY1 + 3, fill=C["red"], width=3)
+        # бегунок: линия через всю шкалу и флажок сверху, за который удобно тянуть
         x = self.x_of(ed.s2o(ed.pos))
-        self.create_line(x, 4, x, self.H - 4, fill="#FFFFFF", width=2)
-        ui.paint(self, 12, 12, [("circle", 6, 6, 6, "#FFFFFF", None)], tag="knob", x=x - 6, y=0, clear=False)
+        if x0 - 2 <= x <= x1 + 2:
+            self.create_line(x, self.RY - 2, x, self.TY1 + 6, fill="#FFFFFF", width=2)
+            ui.paint(self, 16, 20, ui.box(0, 0, 16, 20, 4, "#FFFFFF")
+                     + [("line", [(5.5, 6), (5.5, 14)], C["on_light"], 1.4),
+                        ("line", [(10.5, 6), (10.5, 14)], C["on_light"], 1.4)],
+                     tag="knob", x=x - 8, y=self.RY - 18, clear=False)
+            if self.drag:  # пока тянут — время рядом с бегунком
+                lab = fmt_t(ed.s2o(ed.pos), 2)
+                tx = x + 12 if x + 90 < x1 else x - 12
+                self.create_text(tx, self.RY - 8, text=lab, anchor="w" if tx > x else "e", fill="#FFFFFF",
+                                 font=ui.font(12, "semibold"))
 
-    def _grab(self, x):
-        ed = self.ed
-        cands = [("in", ed.s2o(ed.tin)), ("out", ed.s2o(ed.tout))]
-        if ed.sel_a is not None and ed.sel_b is not None:
-            cands += [("sa", ed.sel_a), ("sb", ed.sel_b)]
-        best = min(cands, key=lambda c: abs(self.x_of(c[1]) - x))
-        return best[0] if abs(self.x_of(best[1]) - x) <= 7 else None
-
+    # --- мышь
     def _hover(self, e):
         if self.ed.dur:
-            self.configure(cursor="sb_h_double_arrow" if self._grab(e.x) else "")
+            near = abs(e.x - self.x_of(self.ed.s2o(self.ed.pos))) <= 9
+            self.configure(cursor="sb_h_double_arrow" if near else "")
 
     def _press(self, e):
         ed = self.ed
         if not ed.dur or ed.saving:
             return
         ed.stop_play()
-        self.drag = self._grab(e.x)
-        if self.drag is None:
-            if e.y < self.TY0:
-                self.drag = "scrub"
-                self._motion(e)
-            else:  # по кадрам: щелчок — перейти, протянуть — выделить кусок
-                self.drag = "pending"
-                self.press_x, self.press_t = e.x, self.t_of(e.x)
+        self.drag = True
+        o = self.t_of(e.x)
+        if e.y >= self.TY0:  # по кадрам — ещё и выделить кусок под мышью
+            ed.select_at(ed.o2s(o))
+        ed.seek(ed.o2s(o), exact=False)
+        ed.changed()
 
     def _motion(self, e):
         ed = self.ed
         if not self.drag or not ed.dur:
             return
-        o = self.t_of(e.x)
-        d = self.drag
-        if d == "pending":
-            if abs(e.x - self.press_x) < 4:
-                return
-            self.drag = d = "sb"
-            ed.marked = None
-            ed.sel_a = self.press_t
-        if d == "in":
-            ed.tin = min(ed.o2s(o), ed.tout - MIN_PART)
-            s = ed.tin
-        elif d == "out":
-            ed.tout = max(ed.o2s(o), ed.tin + MIN_PART)
-            s = ed.tout
-        else:
-            if d == "sa":
-                ed.sel_a = o
-            elif d == "sb":
-                ed.sel_b = o
-            s = ed.o2s(o)
-        ed.seek(s, exact=False)
+        if self.zoom > 1.0:  # у края шкалы — прокручивать
+            v0, v1 = self.span()
+            if e.x < self.PAD + 10:
+                self.v0 -= (v1 - v0) * 0.04
+            elif e.x > self.winfo_width() - self.PAD - 10:
+                self.v0 += (v1 - v0) * 0.04
+        ed.seek(ed.o2s(self.t_of(e.x)), exact=False)
         ed.changed()
 
     def _release(self, e):
         ed = self.ed
-        if self.drag == "pending":  # просто щелчок по кадрам
-            self.drag = None
-            sel = ed._sel(raw=True)
-            if sel and not (sel[0] <= self.press_t <= sel[1]):
-                ed.sel_a = ed.sel_b = None
-            ed.seek(ed.o2s(self.press_t), exact=True)
-            ed.changed()
-            return
         if self.drag:
-            self.drag = None
+            self.drag = False
             ed.seek(ed.pos, exact=True)
             ed.changed()
+
+    def _wheel(self, e):
+        ed = self.ed
+        if not ed.dur:
+            return "break"
+        u = ui._wheel_units(e)
+        if e.state & (0x4 | 0x8) and not (e.state & 0x1):  # Ctrl / Cmd — масштаб под мышью
+            self.set_zoom(self.zoom * (1.25 ** -u), anchor=self.t_of(e.x))
+        elif self.zoom > 1.0:
+            v0, v1 = self.span()
+            self.v0 += u * (v1 - v0) * 0.08
+            ed.changed()
+        return "break"
 
 
 # --- вкладка ---------------------------------------------------------------------------------
@@ -452,8 +490,14 @@ class EditorPanel(tk.Frame):
         self._photo = None
         self._last_dest = None
         self._strip_imgs = None
-        self.marked = None   # кусок исходника, отмеченный к удалению (красный)
-        self.undo = []       # прежние списки удалённых кусков — для «Отменить удаление»
+        self.marked = None   # (прежняя схема, не используется)
+        self.splits = []     # разрезы — моменты исходника, где видео поделено на куски
+        self.selected = None  # выделенный кусок исходника (a, b) — его удалит Delete
+        self.undo = []       # прежние (удалённые, разрезы) — для «Отменить»
+        self.zoom = 1.0      # лупа в окне просмотра
+        self.zc = [0.5, 0.5]  # центр лупы (доли кадра)
+        self._pan = None
+        self.big_geom = None  # геометрия окна до «Крупно»
         self._build()
         self._tick()
 
@@ -473,42 +517,67 @@ class EditorPanel(tk.Frame):
         self.b_last = ui.Button(head, "Последняя запись", self.open_last, kind="secondary", icon="film", height=32,
                                 radius=8, size=13)
         self.b_last.pack(side="right", padx=(0, 8))
+        self.b_big = ui.IconButton(head, "expand", self.toggle_big, "Крупно: окно на весь экран", bg=bg,
+                                   size=32, glyph=18)
+        self.b_big.pack(side="right", padx=(0, 8))
 
-        # снизу вверх: подсказка, вырезанные куски, шкала, кнопки просмотра — а превью занимает остальное
-        self.help = ui.autowrap(ui.label(self, "", 12, C["muted"], wraplength=self.W, justify="left"))
+        # управление (снизу вверх: подсказка, кнопки разреза, шкала, кнопки просмотра) — в своей рамке:
+        # в узком окне она под видео, в широком (вертикальное видео) — справа, а видео во всю высоту слева
+        self.ctrl = ctrl = tk.Frame(self, bg=bg)
+        self.help = ui.autowrap(ui.label(ctrl, "", 12, C["muted"], wraplength=self.W, justify="left"))
         self.help.pack(side="bottom", anchor="w", pady=(8, 0))
 
-        row = tk.Frame(self, bg=bg)
+        row = tk.Frame(ctrl, bg=bg)
         row.pack(side="bottom", fill="x", pady=(6, 0))
-        self.b_cut = ui.Button(row, "Вырезать выделенное", self.cut, kind="quiet", icon="scissors", height=32,
-                               radius=8, size=13, tip="Сначала протяните мышью по кадрам на шкале")
+        self.b_cut = ui.Button(row, "Разрезать здесь", self.split_here, kind="quiet", icon="scissors", height=34,
+                               radius=8, size=13, tip="Разрезать видео там, где бегунок  (S или Cmd/Ctrl+B)")
         self.b_cut.pack(side="left")
-        self.b_del = ui.Button(row, "Удалить", self.delete_marked, kind="quiet", icon="trash", height=32,
-                               radius=8, size=13, tip="Убрать отмеченный кусок из видео  (Delete)")
+        self.b_del = ui.Button(row, "Удалить кусок", self.delete_selected, kind="quiet", icon="trash", height=34,
+                               radius=8, size=13, tip="Убрать выделенный (в жёлтой рамке) кусок  (Delete)")
         self.b_del.pack(side="left", padx=(8, 0))
-        self.b_undo = ui.Button(row, "Отменить удаление", self.undo_delete, kind="secondary", icon="undo",
-                                height=32, radius=8, size=13, tip="Вернуть последний удалённый кусок  (Ctrl+Z)")
+        self.b_undo = ui.IconButton(row, "undo", self.undo_delete, "Отменить последнее действие  (Cmd/Ctrl+Z)", bg=bg)
         self.b_undo.pack(side="left", padx=(8, 0))
-        self.b_reset = ui.IconButton(row, "refresh", self.reset, "Начать заново: вернуть всё удалённое и обрезанное",
+        self.b_reset = ui.IconButton(row, "refresh", self.reset, "Начать заново: убрать все разрезы и вернуть удалённое",
                                      bg=bg)
         self.b_reset.pack(side="right")
 
-        self.tl = Timeline(self, self)
-        self.tl.pack(side="bottom", fill="x", pady=(6, 0))
+        self.tl = Timeline(ctrl, self)
+        self.tl.pack(side="bottom", fill="x", pady=(4, 0))
 
-        row = tk.Frame(self, bg=bg)
+        row = tk.Frame(ctrl, bg=bg)
         row.pack(side="bottom", fill="x", pady=(10, 0))
         self.b_play = ui.IconButton(row, "play", self.toggle_play, "Смотреть без звука  (Пробел)", bg=bg)
         self.b_play.pack(side="left")
-        self.time_lbl = ui.label(row, "00:00.0 / 00:00.0", 13, C["text2"], mono=True)
+        self.b_fprev = ui.IconButton(row, "frame_prev", lambda: self.step_frames(-1),
+                                     "Кадр назад  (←, с Shift — секунда)", bg=bg)
+        self.b_fprev.pack(side="left", padx=(4, 0))
+        self.b_fnext = ui.IconButton(row, "frame_next", lambda: self.step_frames(1),
+                                     "Кадр вперёд  (→, с Shift — секунда)", bg=bg)
+        self.b_fnext.pack(side="left")
+        self.time_lbl = ui.label(row, "00:00.00 / 00:00.00", 13, C["text2"], mono=True)
         self.time_lbl.pack(side="left", padx=(8, 0))
+        self.b_zin = ui.IconButton(row, "plus", lambda: self.tl.set_zoom(self.tl.zoom * 2),
+                                   "Крупнее шкала  (+, Cmd/Ctrl + колесо)", bg=bg)
+        self.b_zin.pack(side="right")
+        self.zoom_lbl = ui.label(row, "×1", 12, C["muted"], mono=True)
+        self.zoom_lbl.pack(side="right", padx=4)
+        self.b_zout = ui.IconButton(row, "minus", lambda: self.tl.set_zoom(self.tl.zoom / 2), "Мельче шкала  (−)",
+                                    bg=bg)
+        self.b_zout.pack(side="right")
 
-        card = ui.Card(self, pad=6, fill=C["panel"])
-        card.pack(side="top", fill="both", expand=True, pady=(10, 0))
+        self.card = card = ui.Card(self, pad=6, fill=C["panel"])
+        self.side = None
+        self._place_parts(False)
+        self.bind("<Configure>", lambda e: self.after_idle(self._relayout), add="+")
         self.pc = tk.Canvas(card.body, bg=C["video"], height=160, width=200, highlightthickness=0, bd=0)
         self.pc.pack(fill="both", expand=True)
         self.pc.bind("<Configure>", self._pc_conf)
-        self.pc.bind("<ButtonRelease-1>", lambda e: self.toggle_play() if self.dur else self.open_dialog())
+        self.pc.bind("<ButtonPress-1>", self._pc_press)
+        self.pc.bind("<B1-Motion>", self._pc_drag)
+        self.pc.bind("<ButtonRelease-1>", self._pc_release)
+        self.pc.bind("<Double-Button-1>", lambda e: self.set_zoom(1.0))
+        for ev in ("<MouseWheel>", "<Button-4>", "<Button-5>"):
+            self.pc.bind(ev, self._pc_wheel)
 
         # низ окна: итог, лимит, «Сохранить» — всегда на виду
         self.foot = ft = tk.Frame(self.foot_parent, bg=bg)
@@ -530,12 +599,122 @@ class EditorPanel(tk.Frame):
         self.status.bind("<ButtonRelease-1>", lambda e: self._open_folder())
         self.changed()
 
+    def _place_parts(self, side):
+        """side=True: видео слева во всю высоту, управление справа. False: видео сверху, управление под ним."""
+        if side == self.side:
+            return
+        self.side = side
+        self.card.pack_forget()
+        self.ctrl.pack_forget()
+        if side:
+            self.card.pack(side="left", fill="y", pady=(10, 0))
+            self.ctrl.pack(side="left", fill="both", expand=True, padx=(16, 0), pady=(10, 0))
+        else:
+            self.ctrl.pack(side="bottom", fill="x")
+            self.card.pack(side="top", fill="both", expand=True, pady=(10, 0))
+            self.card.configure(width=1)
+
+    def _relayout(self):
+        """Широкое окно и вертикальное видео (запись телефона) — видео слева во всю высоту."""
+        w, h = self.winfo_width(), self.winfo_height()
+        vw, vh = getattr(self, "vsize", (0, 0))
+        side = bool(self.prev) and vh > vw > 0 and w >= 820
+        if side:
+            ph = max(200, h - 50)
+            cw = int(min(w * 0.5, max(260, ph * vw / vh + 16)))
+            self.card.pack_propagate(False)
+            if int(self.card.cget("width")) != cw:
+                self.card.configure(width=cw)
+        else:
+            self.card.pack_propagate(True)
+        self._place_parts(side)
+        try:
+            self.help.configure(wraplength=max(200, (self.ctrl.winfo_width() or self.W) - 8))
+        except tk.TclError:
+            pass
+
     def _pc_conf(self, e):
+        self._apply_size()
+        self._draw_preview()
+
+    def _apply_size(self):
+        """Кадры для просмотра — по размеру окна просмотра (с лупой — крупнее, потом обрезаются)."""
         if self.prev:
-            self.prev.size = (max(40, e.width), max(40, e.height))
+            w, h = max(40, self.pc.winfo_width()), max(40, self.pc.winfo_height())
+            self.prev.size = (int(w * self.zoom), int(h * self.zoom))
             if not self.prev.playing:
                 self.prev.request(self.pos, exact=True)
+
+    # --- лупа: колесо над видео — крупнее/мельче, потянуть — двигать, двойной щелчок — как было
+    def set_zoom(self, z, at=None):
+        z = min(max(z, 1.0), 4.0)
+        if at is not None and self._photo is not None:
+            self.zc = list(at)
+        if z == 1.0:
+            self.zc = [0.5, 0.5]
+        if z != self.zoom:
+            self.zoom = z
+            self._apply_size()
+        self._recrop()
+
+    def _pc_point(self, e):
+        """Точка кадра под мышью (доли 0..1) с учётом лупы."""
+        w, h = max(1, self.pc.winfo_width()), max(1, self.pc.winfo_height())
+        fx = self.zc[0] + (e.x / w - 0.5) / self.zoom
+        fy = self.zc[1] + (e.y / h - 0.5) / self.zoom
+        return min(max(fx, 0.0), 1.0), min(max(fy, 0.0), 1.0)
+
+    def _pc_wheel(self, e):
+        if not self.prev:
+            return "break"
+        u = ui._wheel_units(e)
+        self.set_zoom(self.zoom * (1.25 ** -u), at=self._pc_point(e))
+        return "break"
+
+    def _pc_press(self, e):
+        self._pan = (e.x, e.y, list(self.zc), False)
+
+    def _pc_drag(self, e):
+        if not self._pan or self.zoom <= 1.0:
+            return
+        x, y, zc, _ = self._pan
+        w, h = max(1, self.pc.winfo_width()), max(1, self.pc.winfo_height())
+        self.zc = [zc[0] - (e.x - x) / w / self.zoom, zc[1] - (e.y - y) / h / self.zoom]
+        self._pan = (x, y, zc, True)
+        self._recrop()
+
+    def _recrop(self):
+        raw = getattr(self, "_raw", None)
+        if raw is not None:
+            from PIL import ImageTk
+            self._photo = ImageTk.PhotoImage(self._crop(raw), master=self.pc)
         self._draw_preview()
+
+    def _pc_release(self, e):
+        moved = self._pan and self._pan[3]
+        self._pan = None
+        if moved:
+            return
+        if self.dur:
+            self.toggle_play()
+        else:
+            self.open_dialog()
+
+    # --- «Крупно»: главное окно на весь экран и обратно
+    def toggle_big(self):
+        top = self.winfo_toplevel()
+        try:
+            if self.big_geom:
+                top.geometry(self.big_geom)
+                self.big_geom = None
+            else:
+                import android_view
+                self.big_geom = top.geometry()
+                ax, ay, aw, ah = android_view.work_area(top)
+                top.geometry(f"{aw - 16}x{ah - android_view.TITLE_H - 12}+{ax + 8}+{ay + 4}")
+        except tk.TclError:
+            self.big_geom = None
+        self.changed()
 
     # --- файлы
     def _video_dir(self):
@@ -585,20 +764,29 @@ class EditorPanel(tk.Frame):
         if self.prev:
             self.prev.close()
         self.prev, self.path = prev, path
+        try:
+            cc = prev.reader.vs.codec_context
+            self.vsize = (cc.width, cc.height)
+        except Exception:  # noqa
+            self.vsize = (0, 0)
+        self.after_idle(self._relayout)
         self.dur = prev.duration
         self.tin, self.tout, self.pos = 0.0, self.dur, 0.0
         self.cuts, self.sel_a, self.sel_b, self.marked, self.undo = [], None, None, None, []
-        self._photo = None
+        self.splits, self.selected = [], None
+        self.zoom, self.zc = 1.0, [0.5, 0.5]
+        self.tl.zoom, self.tl.v0 = 1.0, 0.0
+        self._photo = self._raw = None
         self.shown_seq = 0
         self.tl.tiles = []
         self.status.configure(text="", cursor="")
         self._last_dest = None
         prev.request(0.0)
-        make_strip(path, 60, Timeline.TY1 - Timeline.TY0, lambda tiles: setattr(self, "_strip_imgs", (path, tiles)))
+        make_strip(path, 120, Timeline.TY1 - Timeline.TY0, lambda tiles: setattr(self, "_strip_imgs", (path, tiles)))
         self.changed()
 
     def edited(self):
-        return bool(self.cuts) or self.tin > 0.05 or (self.dur and self.tout < self.dur - 0.05) or bool(self.marked)
+        return bool(self.cuts) or bool(self.splits) or self.tin > 0.05 or (self.dur and self.tout < self.dur - 0.05)
 
     def close_video(self, ask=True):
         """Убрать видео из монтажа (крестик или после сохранения)."""
@@ -612,11 +800,15 @@ class EditorPanel(tk.Frame):
         self.prev, self.path = None, None
         self.dur = self.tin = self.tout = self.pos = 0.0
         self.cuts, self.sel_a, self.sel_b, self.marked, self.undo = [], None, None, None, []
-        self._photo = None
+        self.splits, self.selected = [], None
+        self.zoom, self.zc = 1.0, [0.5, 0.5]
+        self.tl.zoom, self.tl.v0 = 1.0, 0.0
+        self._photo = self._raw = None
         self.shown_seq = 0
         self.tl.tiles = []
         self.changed()
         self._draw_preview()
+        self.after_idle(self._relayout)
 
     # --- действия
     def seek(self, t, exact=True):
@@ -647,7 +839,14 @@ class EditorPanel(tk.Frame):
         if self.prev:
             self.stop_play()
             self.seek(self.o2s(self.s2o(self.pos) + dt))
+            self.tl.follow(self.s2o(self.pos))
             self.changed()
+
+    def step_frames(self, n):
+        """На n кадров вперёд/назад (по частоте кадров видео)."""
+        if self.prev:
+            fps = self.prev.reader.fps or 30.0
+            self.step(n / fps)
 
     # итоговое время (без удалённых кусков) ↔ время в исходнике
     def kept(self):
@@ -686,6 +885,72 @@ class EditorPanel(tk.Frame):
         if k and self.dur - k[-1][1] > 0.01:
             out.append(o)
         return out
+
+    # --- куски: видео делится разрезами; выделенный кусок удаляется целиком
+    def pieces(self):
+        """Куски итогового видео в исходном времени: оставшиеся части, поделённые разрезами."""
+        out = []
+        for a, b in self.kept():
+            pts = [a] + [x for x in self.splits if a + 0.01 < x < b - 0.01] + [b]
+            out += [(pts[i], pts[i + 1]) for i in range(len(pts) - 1) if pts[i + 1] - pts[i] > 0.005]
+        return out
+
+    def piece_at(self, s):
+        ps = self.pieces()
+        for a, b in ps:
+            if a - 1e-6 <= s < b:
+                return (a, b)
+        return ps[-1] if ps else None
+
+    def split_marks(self):
+        """Разрезы на итоговой шкале (без мест удалённых кусков)."""
+        out = []
+        for a, b in self.kept():
+            out += [self.s2o(x) for x in self.splits if a + 0.01 < x < b - 0.01]
+        return out
+
+    def _push_undo(self):
+        self.undo.append((list(self.cuts), list(self.splits)))
+
+    def split_here(self):
+        """«Разрезать здесь»: видео делится на два куска там, где бегунок."""
+        if not self.prev or self.saving:
+            return
+        self.stop_play()
+        s = self.pos
+        p = self.piece_at(s)
+        if not p:
+            return
+        fr = 1.0 / (self.prev.reader.fps or 30.0)
+        if s - p[0] < fr or p[1] - s < fr:  # у самого края куска резать нечего
+            self._hint_once("Бегунок на краю куска — передвиньте его внутрь куска и разрежьте.")
+            return
+        self._push_undo()
+        self.splits = sorted(self.splits + [s])
+        self.selected = None
+        self.changed()
+
+    def select_at(self, s):
+        self.selected = self.piece_at(s)
+
+    def delete_selected(self):
+        """«Удалить кусок»: выделенный кусок исчезает из шкалы, просмотра и итогового видео."""
+        if not self.selected or self.saving:
+            return
+        if len(self.pieces()) < 2:
+            self._hint_once("Сначала разрежьте видео: поставьте бегунок и нажмите «Разрезать здесь».")
+            return
+        self.stop_play()
+        a, b = self.selected
+        self._push_undo()
+        self.cuts = merge(self.cuts + [(a, b)])  # разрезы остаются: на краях удалённого куска их не видно
+        self.selected = None
+        self.seek(min(b, self.dur))
+        self.changed()
+
+    def _hint_once(self, text):
+        self._hint_override = text
+        self.changed()
 
     def _sel(self, raw=False):
         """Выделенный кусок на шкале (итоговое время); raw — как нарисован."""
@@ -731,17 +996,22 @@ class EditorPanel(tk.Frame):
         if not self.undo:
             return
         self.stop_play()
-        self.cuts = self.undo.pop()
-        self.marked = None
+        prev = self.undo.pop()
+        if isinstance(prev, tuple):
+            self.cuts, self.splits = prev
+        else:
+            self.cuts = prev
+        self.marked = self.selected = None
         self.changed()
 
     def reset(self):
         if not self.prev:
             return
         self.stop_play()
-        if self.cuts:
-            self.undo.append(list(self.cuts))
+        if self.cuts or self.splits:
+            self._push_undo()
         self.tin, self.tout, self.cuts, self.sel_a, self.sel_b, self.marked = 0.0, self.dur, [], None, None, None
+        self.splits, self.selected = [], None
         self.changed()
 
     def segments(self):
@@ -754,11 +1024,15 @@ class EditorPanel(tk.Frame):
         playing = loaded and self.prev.playing
         self.b_play.set("pause" if playing else "play", loaded and idle,
                         "Пауза  (Пробел)" if playing else "Смотреть без звука  (Пробел)")
-        self.b_cut.set(enabled=loaded and idle and self._sel() is not None)
-        self.b_del.set(enabled=loaded and idle and self.marked is not None)
+        self.b_cut.set(enabled=loaded and idle)
+        self.b_del.set(enabled=loaded and idle and self.selected is not None)
         self.b_undo.set(enabled=loaded and idle and bool(self.undo))
-        self.b_reset.set(enabled=loaded and idle and (bool(self.cuts) or self.tin > 0 or self.tout < self.dur
-                                                     or self.sel_a is not None or bool(self.marked)))
+        self.b_reset.set(enabled=loaded and idle and (bool(self.cuts) or bool(self.splits)))
+        for b in (self.b_fprev, self.b_fnext, self.b_zin, self.b_zout):
+            b.set(enabled=loaded and idle)
+        self.zoom_lbl.configure(text=f"×{self.tl.zoom:.0f}" if self.tl.zoom >= 1.95 else "×1")
+        self.b_big.set("collapse" if self.big_geom else "expand", True,
+                       "Обычный размер окна" if self.big_geom else "Крупно: окно на весь экран")
         self.b_open.set(enabled=idle)
         self.b_close.set(enabled=loaded and idle)
         if loaded and not self.b_close.winfo_ismapped():
@@ -771,9 +1045,9 @@ class EditorPanel(tk.Frame):
         total = sum(b - a for a, b in segs)
         if not self.saving:
             self.b_save.set(text="Сохранить видео…", enabled=loaded and total > 0.05)
-        self.time_lbl.configure(text=f"{fmt_t(self.s2o(self.pos))} / {fmt_t(self.out_dur())}")
+        self.time_lbl.configure(text=f"{fmt_t(self.s2o(self.pos), 2)} / {fmt_t(self.out_dur(), 2)}")
         if loaded:
-            tw = max(120, self.winfo_width() - self.b_open.winfo_width() - self.b_last.winfo_width() - 30)
+            tw = max(120, self.winfo_width() - self.b_open.winfo_width() - self.b_last.winfo_width() - 80)
             self.title.configure(text=ui.ellipsize(ui.font(15, "semibold"), os.path.basename(self.path), tw))
             self.total_lbl.configure(text=fmt_t(total))
             parts = [f"из {fmt_t(self.dur)}"]
@@ -789,20 +1063,25 @@ class EditorPanel(tk.Frame):
             self.title.configure(text="Монтаж")
             self.total_lbl.configure(text="—")
             self.sum_lbl.configure(text="Откройте видео, чтобы обрезать его или вырезать лишнее.")
-        sel = self._sel()
+        override = getattr(self, "_hint_override", None)
+        self._hint_override = None
         if not loaded:
             hint = ""
-        elif self.marked:
-            hint = "Кусок отмечен красным. Нажмите «Удалить» — он исчезнет из видео. Esc — передумать."
-        elif sel:
-            hint = (f"Выделено {fmt_t(sel[1] - sel[0])}. Нажмите «Вырезать выделенное». "
-                    "Края выделения можно подвинуть, Esc — снять выделение.")
-        elif self.cuts:
-            hint = ("Удалено — шкала и просмотр уже без этого куска (красная черта — место склейки). "
-                    "«Отменить удаление» вернёт его. Когда готово — «Сохранить видео» внизу.")
+        elif override:
+            hint = override
+        elif self.selected:
+            d = self.selected[1] - self.selected[0]
+            hint = (f"Выделен кусок {fmt_t(d, 2)} (жёлтая рамка). «Удалить кусок» или Delete — убрать его из видео."
+                    if len(self.pieces()) > 1 else
+                    "Видео пока целое. Поставьте бегунок на начало лишнего и нажмите «Разрезать здесь» (S), "
+                    "потом — на конец и ещё раз.")
+        elif self.splits or self.cuts:
+            hint = ("Щёлкните по куску на шкале — он выделится жёлтой рамкой, Delete — удалить. "
+                    "Белый штрих — разрез, красный — место удалённого куска. Cmd/Ctrl+Z — отменить.")
         else:
-            hint = ("Чтобы убрать кусок: протяните мышью по кадрам на шкале → «Вырезать выделенное» → «Удалить». "
-                    "Начало и конец видео обрезаются белыми ручками по краям шкалы.")
+            hint = ("Как вырезать кусок: 1) тяните белый бегунок (или ← → по кадру) на начало лишнего — «Разрезать здесь» (S); "
+                    "2) на конец — ещё раз «Разрезать здесь»; 3) щёлкните по куску между разрезами и нажмите Delete. "
+                    "Колесо над видео — лупа, над шкалой с Cmd/Ctrl — масштаб.")
         self.help.configure(text=hint)
         self.tl.redraw()
 
@@ -813,6 +1092,9 @@ class EditorPanel(tk.Frame):
         w, h = max(c.winfo_width(), 10), max(c.winfo_height(), 10)
         if self._photo is not None:
             c.create_image(w / 2, h / 2, image=self._photo)
+            if self.zoom > 1.0:
+                c.create_text(10, 10, anchor="nw", fill="#FFFFFF", font=ui.font(12, "semibold"),
+                              text=f"Лупа ×{self.zoom:.1f} · двойной щелчок — как было")
         elif not self.prev:
             ui.paint(c, 56, 56, ui.box(0, 0, 56, 56, 16, C["panel"], C["line"])
                      + ui.icon_shapes("film", 14, 14, 28, C["text2"]), tag="empty", x=w / 2 - 28, y=h / 2 - 70,
@@ -824,6 +1106,18 @@ class EditorPanel(tk.Frame):
         if self.prev and self.prev.busy:
             c.create_text(w - 12, 12, text="…", fill=C["text2"], anchor="ne", font=ui.font(14, "semibold"))
 
+    def _crop(self, img):
+        """С лупой кадр приходит крупнее окна — показать его часть вокруг центра лупы."""
+        if self.zoom <= 1.0:
+            return img
+        w, h = max(40, self.pc.winfo_width()), max(40, self.pc.winfo_height())
+        cw, ch = min(w, img.width), min(h, img.height)
+        cx = min(max(self.zc[0] * img.width, cw / 2), img.width - cw / 2)
+        cy = min(max(self.zc[1] * img.height, ch / 2), img.height - ch / 2)
+        self.zc = [cx / img.width, cy / img.height]
+        x0, y0 = int(cx - cw / 2), int(cy - ch / 2)
+        return img.crop((x0, y0, x0 + int(cw), y0 + int(ch)))
+
     def _tick(self):
         p = self.prev
         if p:
@@ -831,11 +1125,13 @@ class EditorPanel(tk.Frame):
             if out and out[0] != self.shown_seq:
                 from PIL import ImageTk
                 self.shown_seq = out[0]
-                self._photo = ImageTk.PhotoImage(out[2], master=self.pc)
+                self._raw = out[2]
+                self._photo = ImageTk.PhotoImage(self._crop(out[2]), master=self.pc)
                 if p.playing:
                     self.pos = out[1]
+                    self.tl.follow(self.s2o(self.pos))
                 self._draw_preview()
-                self.time_lbl.configure(text=f"{fmt_t(self.s2o(self.pos))} / {fmt_t(self.out_dur())}")
+                self.time_lbl.configure(text=f"{fmt_t(self.s2o(self.pos), 2)} / {fmt_t(self.out_dur(), 2)}")
                 self.tl.redraw()
             was = getattr(self, "_was_playing", False)
             if was and not p.playing:  # просмотр дошёл до конца
@@ -932,22 +1228,41 @@ class EditorPanel(tk.Frame):
         self.stop_play()
 
     def key(self, e):
-        """Клавиши, когда открыта вкладка «Монтаж» (фокус не в поле ввода)."""
+        """Клавиши, когда открыта вкладка «Монтаж» (фокус не в поле ввода). Как в CapCut/iMovie/Shotcut:
+        Пробел — смотреть, ← → — кадр (с Shift — секунда), S или Cmd/Ctrl+B — разрезать, Delete — удалить
+        выделенный кусок, Cmd/Ctrl+Z — отменить, + / − — масштаб шкалы, Esc — снять выделение."""
         if isinstance(e.widget, tk.Entry) or not self.prev:
             return None
         k = e.keysym
+        sc = ui.shortcut(e)
+        if sc is not None:
+            if sc == "z":
+                self.undo_delete()
+            elif sc == "b":
+                self.split_here()
+            else:
+                return None
+            return "break"
         if k == "space":
             self.toggle_play()
         elif k in ("Left", "Right"):
-            self.step((-1 if k == "Left" else 1) * (0.1 if e.state & 0x1 else 1.0))
+            sign = -1 if k == "Left" else 1
+            if e.state & 0x1:
+                self.step(sign * 1.0)
+            else:
+                self.step_frames(sign)
         elif k in ("Delete", "BackSpace"):
-            if not self.marked:
-                self.cut()
-            self.delete_marked()
+            self.delete_selected()
         elif k == "Escape":
-            self.clear_sel()
-        elif k in ("z", "Z") and e.state & (0x4 | 0x8):
-            self.undo_delete()
+            if self.selected:
+                self.selected = None
+                self.changed()
+        elif k in ("plus", "equal", "KP_Add"):
+            self.tl.set_zoom(self.tl.zoom * 2)
+        elif k in ("minus", "KP_Subtract", "underscore"):
+            self.tl.set_zoom(self.tl.zoom / 2)
+        elif ui.key_letter(e) == "s":
+            self.split_here()
         else:
             return None
         return "break"
