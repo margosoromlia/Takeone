@@ -392,16 +392,28 @@ class StreamReceiver:
         self._last_pli = 0.0
         self._audio_t = None        # время следующего отсчёта звука (для ровных меток)
         self.audio_player = None
+        # метки времени iPhone (RTP): по ним запись идёт ровно, даже если кадры доходят неравномерно
+        self.ts_port = None
+        self.rate = None            # частота меток (кадров за секунду считается по ней), узнаётся сама
+        self._ts_raw = self._ts_ext = None
+        self._rate_ref = None
+        # показ: декодируются все кадры, а картинка для окна готовится только для последнего
+        self._render_ev = threading.Event()
+        self._st = {"au": 0, "dec": 0, "ren": 0, "dec_s": 0.0, "ren_s": 0.0, "qmax": 0, "skips": 0,
+                    "t": time.monotonic()}
         self.running = True
         threading.Thread(target=self._decode_loop, daemon=True).start()
+        threading.Thread(target=self._render_loop, daemon=True).start()
 
     # --- подключение
-    def attach(self, port, password):
+    def attach(self, port, password, ts_port=None):
         """Помощник поднял сервер — начать приём (видео и звук)."""
         with self.lock:
             self._gen += 1
             gen = self._gen
-            self.port, self.password = port, password
+            self.port, self.password, self.ts_port = port, password, ts_port
+            self._ts_raw = self._ts_ext = None  # у нового сеанса — свой отсчёт меток
+            self._rate_ref = None
         threading.Thread(target=self._video_loop, args=(gen,), daemon=True).start()
         threading.Thread(target=self._audio_loop, args=(gen,), daemon=True).start()
 
@@ -464,6 +476,11 @@ class StreamReceiver:
                 self.log("iosusb: /codec не ответил")
             return
         self._apply_config(cfg)
+        if self.ts_port:
+            got = self._ts_stream(gen)
+            if got or gen != self._gen or not self.running:
+                return
+            self.log("iosusb: поток с метками времени не пошёл — беру кадры по HTTP")
         try:
             s, f, code, headers = _Http.open(self.port, "/stream.bin", self.password, timeout=15)
         except OSError as e:
@@ -474,18 +491,7 @@ class StreamReceiver:
             s.close()
             return
         s.settimeout(None)
-        self.online = True
-        if self.rec_on:
-            self.request_key(force=True)
-        seq0 = self.seq
-
-        def nudge():  # картинки нет 2 с после подключения — ещё раз попросить опорный кадр
-            for _ in range(3):
-                time.sleep(2.0)
-                if gen != self._gen or self.seq != seq0:
-                    return
-                self.request_key(force=True)
-        threading.Thread(target=nudge, daemon=True).start()
+        self._stream_started(gen)
         buf = bytearray()
         try:
             for chunk in _Http.chunks(f):
@@ -510,15 +516,96 @@ class StreamReceiver:
                 self.online = False
                 self._close_segment()
 
-    def _message(self, kind, payload):
+    def _ts_stream(self, gen):
+        """Кадры с метками времени iPhone (отдельный порт помощника). Возвращает, пришло ли хоть что-то."""
+        try:
+            s = socket.create_connection(("127.0.0.1", self.ts_port), timeout=10)
+        except OSError as e:
+            self.log(f"iosusb: ts-поток: {e}")
+            return False
+        got = False
+        try:
+            s.sendall((self.password + "\n").encode())
+            s.settimeout(None)
+            f = s.makefile("rb")
+            self._stream_started(gen)
+            while gen == self._gen and self.running:
+                head = f.read(9)
+                if len(head) < 9:
+                    break
+                ts = int.from_bytes(head[:4], "big")
+                n = int.from_bytes(head[4:8], "big")
+                body = f.read(n - 1) if n > 1 else b""
+                if n > 1 and len(body) < n - 1:
+                    break
+                got = True
+                self._message(head[8], body, ts)
+        except OSError:
+            pass
+        finally:
+            try:
+                s.close()
+            except OSError:
+                pass
+            if gen == self._gen and got:
+                self.online = False
+                self._close_segment()
+        return got
+
+    def _stream_started(self, gen):
+        self.online = True
+        if self.rec_on:
+            self.request_key(force=True)
+        seq0 = self.seq
+
+        def nudge():  # картинки нет 2 с после подключения — ещё раз попросить опорный кадр
+            for _ in range(3):
+                time.sleep(2.0)
+                if gen != self._gen or self.seq != seq0:
+                    return
+                self.request_key(force=True)
+        threading.Thread(target=nudge, daemon=True).start()
+
+    def _extend_ts(self, ts):
+        """32-битная метка → непрерывная (переход через ноль) + оценка частоты меток."""
+        if self._ts_raw is None:
+            ext = ts
+        else:
+            d = (ts - self._ts_raw) & 0xFFFFFFFF
+            if d >= 0x80000000:
+                d -= 0x100000000
+            ext = self._ts_ext + d
+        self._ts_raw, self._ts_ext = ts, ext
+        now = time.monotonic()
+        ref = self._rate_ref
+        if ref is None or ext < ref[0]:
+            self._rate_ref = (ext, now)
+        elif self.rate is None and now - ref[1] >= 3.0:
+            r = (ext - ref[0]) / (now - ref[1])
+            for cand in (24000, 48000, 90000, 30000, 60000, 1000):
+                if abs(r - cand) <= cand * 0.08:
+                    self.rate = cand
+                    self.log(f"iosusb: частота меток {cand} (измерено {r:.0f})")
+                    break
+            else:
+                self._rate_ref = (ext, now)  # не похоже ни на что — мерить заново
+        return ext
+
+    def _message(self, kind, payload, ts=None):
         if kind in (0, 1, 2):
             key = kind != 1
-            self._record(key, payload)
+            ext = self._extend_ts(ts) if ts is not None else None
+            self._st["au"] += 1
+            self._record(key, payload, ext)
             if kind == 2:
                 self._dec_q.append(("reset", None))
-            if len(self._dec_q) > 90:  # не успеваем показывать — пропустить до опорного кадра
+            q = len(self._dec_q)
+            self._st["qmax"] = max(self._st["qmax"], q)
+            if q > 30:  # не успеваем декодировать (>0,5 с отставания) — догнать с ближайшего опорного кадра
                 self._dec_q.clear()
                 self._need_key = True
+                self._st["skips"] += 1
+                self.request_key()
             self._dec_q.append(("au", (key, payload)))
             self._dec_ev.set()
         elif kind == 3:
@@ -574,36 +661,76 @@ class StreamReceiver:
             if self._need_key and not key:
                 continue
             self._need_key = False
+            t0 = time.perf_counter()
             try:
                 frames = ctx.decode(self.av.Packet(au))
             except self.av.error.FFmpegError:
                 self._need_key = True
                 continue
+            self._st["dec_s"] += time.perf_counter() - t0
             for f in frames:
+                self._st["dec"] += 1
                 self._show(f)
+            self._stats()
+
+    def _stats(self):
+        """Раз в 10 с — в журнал: сколько кадров пришло, декодировано, показано и сколько это стоит.
+        По этим строкам видно, где тормозит: в помощнике (мало «пришло») или в Takeone."""
+        st = self._st
+        dt = time.monotonic() - st["t"]
+        if dt < 10:
+            return
+        if st["au"]:
+            self.log(f"поток: пришло {st['au'] / dt:.0f} к/с, декод {st['dec'] / dt:.0f} к/с "
+                     f"({st['dec_s'] * 1000 / max(1, st['dec']):.1f} мс), показано {st['ren'] / dt:.0f} к/с "
+                     f"({st['ren_s'] * 1000 / max(1, st['ren']):.1f} мс), очередь до {st['qmax']}, "
+                     f"пропусков {st['skips']}, метки {'да' if self.rate else 'нет'}")
+        self._st = {"au": 0, "dec": 0, "ren": 0, "dec_s": 0.0, "ren_s": 0.0, "qmax": 0, "skips": 0,
+                    "t": time.monotonic()}
 
     def _show(self, f):
+        """Из потока декодирования: запомнить последний кадр (картинку для окна готовит _render_loop)."""
         cfg = self.config or {}
         disp, rot = cfg.get("display"), self.rotation
         cw, ch = content_size(f.width, f.height, disp)
         r = effective_rotation(f.width, f.height, disp, rot)
         size = (ch, cw) if r in (90, 270) else (cw, ch)
-        img, collapsed = None, False
-        target = self.target
-        if target:
-            try:
-                img, collapsed = render(f, target, disp, rot, self.np)
-            except Exception:  # noqa
-                img = None
-        if collapsed:
-            self.collapsed_frames += 1
-            with self._seg_lock:
-                if self.seg is not None:
-                    self.seg["collapse"] += 1
         with self.lock:
-            self.frame, self.image, self.size = f, img, size
-            self.seq += 1
+            self.frame, self.size = f, size
             self.last_frame = time.monotonic()
+        self._render_ev.set()
+
+    def _render_loop(self):
+        """Картинка для окна — только из последнего кадра: если кадры идут быстрее, чем их успевают
+        уменьшить и показать, промежуточные пропускаются (в запись они всё равно попадают)."""
+        last_f, last_target = None, None
+        while self.running:
+            self._render_ev.wait(0.1)
+            self._render_ev.clear()
+            with self.lock:
+                f = self.frame
+            target = self.target
+            if f is None or (f is last_f and target == last_target):
+                continue
+            last_f, last_target = f, target
+            cfg = self.config or {}
+            img, collapsed = None, False
+            if target:
+                t0 = time.perf_counter()
+                try:
+                    img, collapsed = render(f, target, cfg.get("display"), self.rotation, self.np)
+                except Exception:  # noqa
+                    img = None
+                self._st["ren_s"] += time.perf_counter() - t0
+                self._st["ren"] += 1
+            if collapsed:
+                self.collapsed_frames += 1
+                with self._seg_lock:
+                    if self.seg is not None:
+                        self.seg["collapse"] += 1
+            with self.lock:
+                self.image = img
+                self.seq += 1
 
     def latest(self):
         with self.lock:
@@ -718,7 +845,7 @@ class StreamReceiver:
         else:
             self._close_segment()
 
-    def _record(self, key, au):
+    def _record(self, key, au, ts=None):
         if not self.rec_on:
             return
         with self._seg_lock:
@@ -740,9 +867,20 @@ class StreamReceiver:
                     self.log(f"iosusb: запись: {e}")
                     return
                 seg = self.seg = {"path": path, "mkv": mkv, "t0": now, "end": now, "rot": self.rotation,
-                                  "disp": disp, "collapse": 0, "audio": False}
+                                  "disp": disp, "collapse": 0, "audio": False, "ts0": None, "last": now}
                 self._audio_t = None
-            seg["mkv"].video((now - seg["t0"]) * 1000, key, au)
+            t = now
+            if ts is not None and self.rate:
+                # время кадра — по метке iPhone (когда снят), привязанное к первому кадру куска
+                if seg["ts0"] is None:
+                    seg["ts0"], seg["a0"] = ts, now
+                t = seg["a0"] + (ts - seg["ts0"]) / self.rate
+                if abs(t - now) > 0.4:  # метки разошлись с часами (новый сеанс, долгая задержка) — заново
+                    seg["a0"] += now - t
+                    t = now
+            t = max(t, seg["last"] + 0.001) if seg["mkv"].frames else t
+            seg["last"] = t
+            seg["mkv"].video((t - seg["t0"]) * 1000, key, au)
             seg["end"] = now
 
     def _close_segment(self):
@@ -806,6 +944,17 @@ class EldDecoder:
             asc = bytearray(bytes.fromhex(os.environ["TAKEONE_ELD_ASC"]))
         self.ctx = av.CodecContext.create("aac", "r")
         self.ctx.extradata = bytes(asc)
+        # FFmpeg для ELD нужны частота и каналы явно — без них на настоящем звуке iPhone он падает
+        # с «Internal bug … avcodec_receive_frame()» (так же делает MirrOS, у которого звук на Windows работает)
+        self.ctx.sample_rate = 48000
+        try:
+            self.ctx.layout = "stereo"
+        except Exception:  # noqa — старый PyAV
+            pass
+        try:
+            self.ctx.open()
+        except Exception:  # noqa — откроется сам при первом пакете
+            pass
         self.res = av.AudioResampler(format="s16", layout="stereo", rate=48000)
 
     def decode(self, au):
@@ -937,7 +1086,9 @@ class IOSUSBEngine:
     (окно ExtPanel показывает картинку из self.rtp, кнопки записи отмечают интервалы времени,
     при сохранении ffmpeg вырезает и склеивает ровно эти куски)."""
 
-    FPS = 30
+    FPS = 60        # своя запись: iPhone присылает до ~60 к/с — сохраняем плавно
+    FPS_TOGETHER = 30  # общая запись всё равно собирается в 30 к/с
+    MAX_SIDE = 1920    # как «Макс. сторона» у Android: чётко и файл разумного размера
 
     def __init__(self, udid, title, helper, log_dir, ffmpeg, audio=True):
         self.udid, self.name = udid, title
@@ -1024,8 +1175,11 @@ class IOSUSBEngine:
 
     def _spawn(self, args):
         cmd = list(self.helper) + args + ["--log", self.helper_log]
+        # помощник — с приоритетом выше обычного: туннель к iPhone работает на Python, и если процессор
+        # занят (игра в эмуляторе, браузер), кадры начинают приходить рывками
+        flags = NOWIN | (0x00008000 if IS_WIN else 0)  # ABOVE_NORMAL_PRIORITY_CLASS
         p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                             creationflags=NOWIN, text=True, encoding="utf-8", errors="replace", bufsize=1,
+                             creationflags=flags, text=True, encoding="utf-8", errors="replace", bufsize=1,
                              env=_helper_env())
         lines = collections.deque()
 
@@ -1132,7 +1286,9 @@ class IOSUSBEngine:
                     if line.startswith("status serving") and not attached:
                         attached = True
                         self.state_text = "Жду картинку с iPhone…"
-                        self.rtp.attach(port, pw)
+                        parts = line.split()
+                        ts_port = int(parts[3]) if len(parts) > 3 and parts[3].isdigit() else None
+                        self.rtp.attach(port, pw, ts_port)
                         if self.rec_from is not None or self.rtp.rec_on:
                             self.rtp.request_key(force=True)
                 pres = self._present()
@@ -1293,7 +1449,9 @@ class IOSUSBEngine:
             s["out"] = (h, w) if s["rot_eff"] in (90, 270) else (w, h)
         first = next(p[0] for p in pieces if p[0])
         dw, dh = first["out"]
-        W, H = max(2, dw & ~1), max(2, dh & ~1)
+        k = min(1.0, self.MAX_SIDE / max(dw, dh))
+        W, H = max(2, int(dw * k) & ~1), max(2, int(dh * k) & ~1)
+        fps = self.FPS_TOGETHER if fill else self.FPS
         cmd = [ff, "-y", "-hide_banner", "-loglevel", "error"]
         order = []
         for p in pieces:
@@ -1307,7 +1465,7 @@ class IOSUSBEngine:
             n = len(mine)
             crop = f"crop={s['crop'][0]}:{s['crop'][1]}:0:0," if s.get("crop") else ""
             rot = _transpose(s.get("rot_eff", 0))
-            filters.append(f"[{fi}:v]{crop}{rot}fps={self.FPS},scale={W}:{H}:force_original_aspect_ratio=decrease,"
+            filters.append(f"[{fi}:v]{crop}{rot}fps={fps},scale={W}:{H}:force_original_aspect_ratio=decrease,"
                            f"pad={W}:{H}:(ow-iw)/2:(oh-ih)/2,setsar=1,format=yuv420p,"
                            f"split={n}" + "".join(f"[sv{i}]" for i, _ in mine))
             if s.get("audio"):
@@ -1323,7 +1481,7 @@ class IOSUSBEngine:
                 filters.append(src + f"apad,atrim=end={d:.3f},asetpts=PTS-STARTPTS[a{i}]")
         for i, (s, _, d, _) in enumerate(pieces):
             if s is None:
-                filters.append(f"color=c=black:s={W}x{H}:r={self.FPS}:d={d:.3f},format=yuv420p,setsar=1[v{i}]")
+                filters.append(f"color=c=black:s={W}x{H}:r={fps}:d={d:.3f},format=yuv420p,setsar=1[v{i}]")
                 filters.append(f"anullsrc=r=48000:cl=stereo,atrim=end={d:.3f},asetpts=PTS-STARTPTS[a{i}]")
         labels = "".join(f"[v{i}][a{i}]" for i in range(len(pieces)))
         filters.append(labels + f"concat=n={len(pieces)}:v=1:a=1[v][a]")

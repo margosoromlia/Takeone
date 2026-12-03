@@ -38,4 +38,18 @@ for el in appsrc h264parse mp4mux aacparse avdec_h264 autovideosink autoaudiosin
   gst-inspect-1.0 "$el" > /dev/null || { echo "нет GStreamer-элемента: $el" >&2; exit 1; }
 done
 
+# gst-inspect — внутрь: Takeone по нему пишет в журнал, почему плагин не загрузился (если такое случится)
+cp /ucrt64/bin/gst-inspect-1.0.exe "$OUT/"
+# Проверка «как на чужом компьютере»: без папок MSYS2 в PATH, только сама папка приёмника и Windows.
+# Не валит сборку — только предупреждение в журнале GitHub Actions (по нему видно, чего не хватает).
+WINDIR_U="$(cygpath -u "${SYSTEMROOT:-C:\\Windows}")"
+if PATH="$OUT:$WINDIR_U/System32:$WINDIR_U" GST_PLUGIN_SYSTEM_PATH="$(cygpath -w "$OUT/lib/gstreamer-1.0")" \
+   GST_PLUGIN_PATH="" GST_REGISTRY="$(cygpath -w "$WORK/clean-registry.bin")" GST_REGISTRY_FORK=no \
+   "$OUT/gst-inspect-1.0.exe" avdec_h264 > "$WORK/clean-check.txt" 2>&1; then
+  echo "Проверка без MSYS2: avdec_h264 найден"
+else
+  echo "ПРЕДУПРЕЖДЕНИЕ: без MSYS2 в PATH плагин libav не загрузился:" >&2
+  tail -20 "$WORK/clean-check.txt" >&2 || true
+fi
+
 echo "UxPlay собран в $OUT ($(du -sh "$OUT" | cut -f1))"

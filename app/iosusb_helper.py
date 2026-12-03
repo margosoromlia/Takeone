@@ -169,6 +169,78 @@ def watch_stdin(loop, stop):
     threading.Thread(target=run, daemon=True).start()
 
 
+async def start_ts_stream(server, password):
+    """Свой «подписчик» на кадры — как /stream.bin, но перед каждым сообщением 4 байта: метка времени
+    RTP этого кадра (когда iPhone его снял). По ним запись идёт ровно, без рывков от неравномерной доставки
+    через туннель. Использует внутренности ScreenStreamServer проверенной версии pymobiledevice3; если
+    их нет — None, и Takeone берёт кадры по HTTP (/stream.bin), как раньше.
+    Формат: строка-пароль от Takeone, затем поток записей [ts 4 байта][длина 4][тип 1][данные]."""
+    from pymobiledevice3.remote.core_device import screen_stream
+    log = logging.getLogger("takeone")
+    SubState = getattr(screen_stream, "_SubState", None)
+    need = ("_subscribers", "_stream_ready", "_request_recovery_idr", "_ensure_fresh_stream")
+    if SubState is None or not all(hasattr(server, n) for n in need):
+        log.warning("ts-поток недоступен в этой версии pymobiledevice3")
+        return None, 0
+    loop = asyncio.get_running_loop()
+
+    class TsQueue(asyncio.Queue):
+        def put_nowait(self, item):
+            ts = getattr(server, "_rtp_last_ts", 0) or 0
+            super().put_nowait(((int(ts) & 0xFFFFFFFF).to_bytes(4, "big"), item))
+
+    async def client(reader, writer):
+        q = None
+        try:
+            line = await asyncio.wait_for(reader.readline(), 10)
+            if line.decode("utf-8", "replace").strip() != password:
+                return
+            with contextlib.suppress(asyncio.TimeoutError):
+                await asyncio.wait_for(server._stream_ready.wait(), 20)
+            q = TsQueue(maxsize=64)
+            init = getattr(server, "_init_sequence", None)
+            if init:
+                q.put_nowait(init)  # сразу есть что показать (старый опорный кадр), как у /stream.bin
+            if getattr(server, "_device_silent", False) and hasattr(server, "_device_online_message"):
+                q.put_nowait(server._device_online_message())
+            st = SubState()
+            st.mark_needs_key(loop.time())
+            st.reset_on_key = True
+            server._subscribers[q] = st
+            server._request_recovery_idr(reason="takeone")
+
+            async def escalate():  # как у /stream.bin: кодировщик не дал опорный кадр — попросить ещё
+                for attempt in range(3):
+                    await asyncio.sleep(1.0)
+                    if not st.needs_key or q not in server._subscribers:
+                        return
+                    if attempt < 2:
+                        server._request_recovery_idr(reason="takeone-retry")
+                    else:
+                        with contextlib.suppress(Exception):
+                            await asyncio.wait_for(server._ensure_fresh_stream(force=True), 10)
+            esc = asyncio.ensure_future(escalate())
+            try:
+                while True:
+                    ts, msg = await q.get()
+                    writer.write(ts + msg)
+                    await writer.drain()
+            finally:
+                esc.cancel()
+        except (ConnectionError, OSError, asyncio.CancelledError):
+            pass
+        except Exception:  # noqa — Takeone увидит закрытое соединение и возьмёт кадры по HTTP
+            log.exception("ts-поток")
+        finally:
+            if q is not None:
+                server._subscribers.pop(q, None)
+            with contextlib.suppress(Exception):
+                writer.close()
+
+    srv = await asyncio.start_server(client, "127.0.0.1", 0)
+    return srv, srv.sockets[0].getsockname()[1]
+
+
 async def cmd_serve(udid, port, password, ltrp):
     patch_audio()
     from pymobiledevice3.exceptions import ConnectionTerminatedError, DeveloperDiskImageServiceError
@@ -193,9 +265,14 @@ async def cmd_serve(udid, port, password, ltrp):
             await asyncio.wait_for(DisplayService.stop_all_streams(rsd), 6)
         server = ScreenStreamServer(rsd, bind="127.0.0.1", http_port=port, password=password,
                                     ltrp_enabled=ltrp)
+        ts_srv, ts_port = None, 0
+        try:
+            ts_srv, ts_port = await start_ts_stream(server, password)
+        except Exception:  # noqa
+            log.exception("ts-поток не запущен")
         task = asyncio.ensure_future(server.serve())
         watch_stdin(loop, task.cancel)
-        say("status serving", port)
+        say("status serving", port, ts_port or "")
         gone = False
         try:
             await task
@@ -226,6 +303,9 @@ def cmd_selftest():
     from pymobiledevice3.services.mobile_image_mounter import auto_mount  # noqa: F401
     from pymobiledevice3.lockdown import create_using_usbmux  # noqa: F401
     from pymobiledevice3 import usbmux  # noqa: F401
+    from pymobiledevice3.remote.core_device.screen_stream import _SubState  # noqa: F401 — для ts-потока
+    for name in ("_request_recovery_idr", "_ensure_fresh_stream"):
+        assert hasattr(ScreenStreamServer, name), name
     dec = AACELDDecoder(b"\xF8\xE6\x40\x00")
     assert isinstance(dec, PassThroughEld) and dec.decode(b"ab") == b"ab"
     assert ScreenStreamServer._missing_audio_deps() == []

@@ -26,7 +26,7 @@ import ui_kit as ui
 from ui_kit import C
 
 APP = "Takeone"
-VERSION = "1.9.0-beta1"
+VERSION = "1.9.0-beta4"
 IS_WIN = os.name == "nt"
 IS_MAC = sys.platform == "darwin"
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -106,6 +106,55 @@ def stop_proc(p, timeout=6.0):
             p.wait(3)
         except Exception:
             pass
+
+
+def uxplay_diagnose(uxplay, log):
+    """UxPlay не нашёл плагин GStreamer — дописать в его журнал, почему плагин не загрузился
+    (gst-inspect называет причину: нет библиотеки или она не та). Для разбора по журналу."""
+    if not IS_WIN or "plugin" not in tail(log, 4000).lower():
+        return
+    root = os.path.dirname(uxplay)
+    inspect = os.path.join(root, "gst-inspect-1.0.exe")
+    plugin = os.path.join(root, "lib", "gstreamer-1.0", "libgstlibav.dll")
+    if not (os.path.exists(inspect) and os.path.exists(plugin)):
+        return
+    try:
+        env = uxplay_env(uxplay)
+        env["GST_DEBUG"] = "GST_PLUGIN_LOADING:4"
+        env["GST_REGISTRY"] = os.path.join(DATA_DIR, "gst-registry-diagnose.bin")
+        r = subprocess.run([inspect, plugin], capture_output=True, text=True, encoding="utf-8", errors="replace",
+                           env=env, timeout=60, creationflags=NOWIN)
+        out = ((r.stdout or "") + (r.stderr or "")).strip().splitlines()
+        with open(log, "a", encoding="utf-8") as f:
+            f.write("\n--- Takeone: проверка плагина libav (gst-inspect) ---\n")
+            f.write("\n".join(out[:15] + (["…"] if len(out) > 40 else []) + out[-25:]) + "\n")
+    except Exception as e:  # noqa
+        try:
+            with open(log, "a", encoding="utf-8") as f:
+                f.write(f"\n--- Takeone: проверка плагина не удалась: {e}\n")
+        except OSError:
+            pass
+
+
+def uxplay_failure(log, code):
+    """Короткая причина, почему UxPlay закрылся сразу, — для первой строки сообщения об ошибке
+    (полный хвост журнала идёт ниже, но окно ошибки показывает только первую строку)."""
+    text = tail(log, 6000)
+    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+    low = text.lower()
+    if code in (3221225781, -1073741515):  # 0xC0000135: Windows не нашла DLL
+        return "не хватает файла библиотеки (DLL) — переустановите Takeone"
+    if "plugin 'libav' not found" in low or "plugin \"libav\" not found" in low:
+        return ("в приёмнике не загрузился модуль видео (libav) — пришлите журнал airplay_uxplay.log "
+                "из папки .takeone\\logs")
+    if "address already in use" in low or "10048" in low or "bind" in low and "fail" in low:
+        return ("порт занят другой программой — закройте другие приёмники AirPlay (Vysor, LonelyScreen, "
+                "AirServer) и перезапустите Takeone")
+    for ln in reversed(lines):
+        if any(w in ln.lower() for w in ("error", "fail", "could not", "cannot", "unable", "invalid")):
+            return ln[:200]
+    return (lines[-1][:200] if lines else f"код {code}, журнал пуст") + \
+        f" (журнал: {os.path.basename(log)})"
 
 
 def tail(path, n=1500):
@@ -639,6 +688,12 @@ def uxplay_env(uxplay):
         if os.path.exists(scanner):
             env["GST_PLUGIN_SCANNER"] = scanner
         env["GST_REGISTRY"] = os.path.join(DATA_DIR, f"gst-registry-{VERSION}.bin")
+        if IS_WIN:
+            # Плагины GStreamer — искать в самом uxplay.exe, а не отдельной программой-сканером из подпапки:
+            # Windows ищет библиотеки сначала рядом с программой, потом в System32. Сканер лежит не рядом
+            # с библиотеками UxPlay, и если в System32 есть чужая библиотека с тем же именем (zlib, OpenSSL…),
+            # плагин libav не загружается — «Required gstreamer plugin 'libav' not found».
+            env["GST_REGISTRY_FORK"] = "no"
     return env
 
 
@@ -706,7 +761,10 @@ class AirPlayEngine:
         self.p = popen([ux, *args], stdout=self._logf, stderr=subprocess.STDOUT, env=uxplay_env(ux))
         time.sleep(2.5)
         if self.p.poll() is not None:
-            raise RuntimeError("AirPlay-приёмник не запустился.\n\n" + tail(self.log) +
+            self._logf.flush()
+            uxplay_diagnose(ux, self.log)
+            raise RuntimeError(f"AirPlay-приёмник не запустился: {uxplay_failure(self.log, self.p.returncode)}"
+                               "\n\n" + tail(self.log) +
                                "\n\nНа macOS отключите «Приёмник AirPlay» в Настройки → Основные → "
                                "AirDrop и Handoff, если он занимает порты.")
         threading.Thread(target=self._monitor, daemon=True).start()
@@ -1614,6 +1672,8 @@ class App:
         win_size = cfg.get("win_size", "Большой")
         self.win_size = tk.StringVar(value=win_size if win_size in WIN_SIZES else "Большой")
         self.ap_window = tk.BooleanVar(value=bool(cfg.get("ap_window", True)))
+        # «iPhone по Wi-Fi» в списке устройств — только когда включено в «Ещё ▾» (по умолчанию выключено)
+        self.ap_enabled = tk.BooleanVar(value=bool(cfg.get("ap_enabled", False)))
         self.show_touches = tk.BooleanVar(value=bool(cfg.get("show_touches", False)))
         self.iosusb_beta = tk.BooleanVar(value=bool(cfg.get("iosusb_beta", False)) and IOSUSB_PLATFORM)
         IOSUSB_WATCH[0] = self._iosusb_on()
@@ -1858,8 +1918,7 @@ class App:
                                      height=32, radius=8, size=13)
         self.dev_card = ui.Card(sec, pad=6)
         self.dev_card.pack(fill="x", pady=(10, 0))
-        row = tk.Frame(sec, bg=bg)
-        row.pack(fill="x", pady=(10, 0))
+        row = self.ap_row = tk.Frame(sec, bg=bg)  # «Ещё iPhone по Wi-Fi» — только когда Wi-Fi включён
         self.btn_more_ap = ui.Button(row, "Ещё iPhone по Wi-Fi", self._add_slot, kind="secondary", icon="phone",
                                      height=32, radius=8, size=13,
                                      tip="Ещё один приёмник: «Takeone 2», «Takeone 3» — для второго и третьего iPhone")
@@ -1870,6 +1929,7 @@ class App:
         self.ap_note.pack(side="left", padx=(10, 0))
         self.dev_hint = ui.autowrap(ui.label(sec, "", 12, C["text2"], wraplength=W, justify="left"), pad=12)
         self.dev_hint.pack(anchor="w", pady=(10, 0))
+        self._show_ap_row()
 
         # настройки: главное сверху, остальное — под «Ещё»
         self.set_card = ui.Card(sc, pad=16)
@@ -1917,6 +1977,9 @@ class App:
             self.tg_sharp, _ = self._toggle_row(mo, "Чёткая картинка (Retina)",
                                                 "Видео Android через видеочип Mac — резко и плавно", self.sharp,
                                                 self.save_settings)
+        self._toggle_row(mo, "iPhone по Wi-Fi (AirPlay)",
+                         "Строки «iPhone по Wi-Fi · «Takeone»» в списке устройств. Выключено — их нет, "
+                         "приёмник не запускается", self.ap_enabled, self._ap_changed)
         self._toggle_row(mo, "iPhone по Wi-Fi — в окне Takeone",
                          "Кнопки записи прямо в окне, как у Android. Выключите, если картинки нет: "
                          "тогда её покажет окно UxPlay с отдельным пультом", self.ap_window, self.save_settings)
@@ -2022,6 +2085,8 @@ class App:
         out = list(self.dev_android) + list(self.dev_ios) + (list(self.dev_iosusb) if self._iosusb_on() else [])
         ok = self._airplay_ok()
         for k in range(1, self.ap_slots + 1):
+            if not self.ap_enabled.get() and f"airplay:{k}" not in self.ext:
+                continue  # Wi-Fi выключен — строки нет (если окно этого приёмника открыто — строка остаётся)
             name = ap_receiver_name(self.ap_name.get(), k)
             out.append({"id": f"airplay:{k}", "kind": "airplay", "slot": k, "ready": ok,
                         "title": f"iPhone по Wi-Fi · «{name}»",
@@ -2085,6 +2150,25 @@ class App:
             self.selected.append(row.uid)
         for r in self.rows:
             r.set(checked=r.uid in self.selected or r.uid in self._open_ids())
+        self.update_buttons()
+
+    def _show_ap_row(self):
+        """Строка «Ещё iPhone по Wi-Fi» — только когда Wi-Fi включён."""
+        if self.ap_enabled.get():
+            if not self.ap_row.winfo_ismapped():
+                self.ap_row.pack(fill="x", pady=(10, 0), before=self.dev_hint)
+        elif self.ap_row.winfo_ismapped():
+            self.ap_row.pack_forget()
+
+    def _ap_changed(self):
+        """Переключатель «iPhone по Wi-Fi (AirPlay)»: строки приёмников появляются / пропадают из списка."""
+        if not self.ap_enabled.get():
+            open_slots = [int(u.split(":")[1]) for u in self.ext if u.startswith("airplay:")]
+            self.ap_slots = max([1] + open_slots)
+            self.selected = [u for u in self.selected if not u.startswith("airplay:")]
+        self._show_ap_row()
+        self.save_settings()
+        self._render_rows()
         self.update_buttons()
 
     def _add_slot(self):
@@ -2741,6 +2825,7 @@ class App:
                        "sharp": self.sharp.get(), "more_open": self.more_open,
                        "replay_sec": self.replay_sec.get(), "ap_window": self.ap_window.get(),
                        "show_touches": self.show_touches.get(), "iosusb_beta": self.iosusb_beta.get(),
+                       "ap_enabled": self.ap_enabled.get(),
                        "edit_speed": self.editor.speed.get() if getattr(self, "editor", None) else self.edit_speed})
 
     # --- таймер
@@ -2800,17 +2885,20 @@ class App:
             self._pending_open = []
             return
         names = ", ".join(d["title"] for d in self.devices() if d["id"] in todo) or "Новое устройство"
-        if self._rec_active() or any(c.state == "saving" for c in self._controllers()):
+        if any(c.state == "saving" for c in self._controllers()):
+            # пока сохраняется видео, окна не открываются — откроется сразу после сохранения
             if self._pending_note != tuple(todo):
                 self._pending_note = tuple(todo)
-                self.status.set(f"Подключено: {names}. Откроется, когда запись закончится — или отметьте "
-                                "и нажмите «Добавить в запись»")
+                self.status.set(f"Подключено: {names}. Откроется, как только сохранится видео")
             return
         if self.busy:
             return  # откроем на следующем тике
+        # идёт запись — открыть сразу: при общей записи устройство присоединяется к ней с этого момента
+        # (до него на его месте — чёрный экран), при раздельной — открывается со своей кнопкой записи
+        joins = self._rec_active() and self.together.get()
         self._pending_open, self._pending_note = [], None
         self.selected = list(dict.fromkeys(list(self.selected) + todo))
-        self.status.set(f"Подключено: {names} — открываю трансляцию")
+        self.status.set(f"Подключено: {names} — " + ("открываю и добавляю в запись" if joins else "открываю трансляцию"))
         self.open_devices()
 
     def tick(self):
