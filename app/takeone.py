@@ -26,13 +26,16 @@ import ui_kit as ui
 from ui_kit import C
 
 APP = "Takeone"
-VERSION = "1.8.1"
+VERSION = "1.9.0-beta1"
 IS_WIN = os.name == "nt"
 IS_MAC = sys.platform == "darwin"
 HERE = os.path.dirname(os.path.abspath(__file__))
 FROZEN = getattr(sys, "frozen", False)
 BUNDLE = getattr(sys, "_MEIPASS", HERE)       # в собранном приложении — папка с ресурсами
 BIN = os.path.join(BUNDLE, "bin")              # встроенные scrcpy / adb / ffmpeg / uxplay / ios_capture
+# «iPhone по кабелю на Windows (бета)»: помощник ios_usb (bin/ios_usb). Выключено — ничего из этого не запускается.
+IOSUSB_PLATFORM = IS_WIN or bool(os.environ.get("TAKEONE_IOSUSB_HELPER"))
+IOSUSB_WATCH = [False]  # следить за iPhone на кабеле (usbmux) — только когда бета включена
 DATA_DIR = os.path.join(os.path.expanduser("~"), ".takeone")
 LOG_DIR = os.path.join(DATA_DIR, "logs")
 os.makedirs(LOG_DIR, exist_ok=True)
@@ -588,6 +591,12 @@ def usb_signature(adb):
             sig.append(("ios", len(re.findall(r"\biP(?:hone|ad)\b", r.stdout))))
         except (OSError, subprocess.SubprocessError):
             pass
+    if IOSUSB_WATCH[0]:
+        try:
+            import iosusb
+            sig.append(("iosusb", ",".join(sorted(iosusb.usbmux_udids() or []))))
+        except Exception:  # noqa
+            pass
     return tuple(sorted(sig))
 
 
@@ -907,6 +916,10 @@ class ExtDevice:
         self.base_title = dev["title"]
         if self.kind == "ios":
             self.engine = IOSEngine(dev["uid"])
+        elif self.kind == "iosusb":
+            import iosusb
+            self.engine = iosusb.IOSUSBEngine(dev["uid"], dev["title"], iosusb.helper_cmd(BIN), LOG_DIR,
+                                              tool("ffmpeg"))
         else:
             slot = dev["slot"]
             self.engine = AirPlayEngine(ap_receiver_name(app.ap_name.get(), slot), AP_PORTS.get(slot), slot,
@@ -945,7 +958,7 @@ class ExtDevice:
 
     def present(self):
         """Устройство на месте: у iPhone по кабелю — кабель не вынут (или уже вставлен снова)."""
-        return self.alive() and not (self.kind == "ios" and getattr(self.engine, "lost", False))
+        return self.alive() and not (self.kind in ("ios", "iosusb") and getattr(self.engine, "lost", False))
 
     def ready(self):
         return self.present() and (self.kind == "ios" or self.engine.client_connected())
@@ -969,6 +982,14 @@ class ExtDevice:
         """(название, подпись, статус) для строки списка."""
         if self.kind == "ios":
             return self.base_title, "по кабелю · окно iPhone/iPad открыто", ("live", "В окне")
+        if self.kind == "iosusb":
+            if getattr(self.engine, "fatal", None):
+                return self.base_title, self.engine.fatal.split("\n")[0], ("wait", "Ошибка")
+            if self.engine.lost:
+                return self.base_title, "кабель отключён — подключите снова", ("wait", "Ждёт")
+            if not self.engine.client_connected():
+                return self.base_title, "по кабелю (бета) · подключаюсь…", ("wait", "Подключаю")
+            return self.base_title, "по кабелю (бета) · окно открыто", ("live", "В окне")
         name = self.engine.name
         if self.engine.client_connected():
             client = self.engine.client_name()
@@ -1048,7 +1069,7 @@ class ExtDevice:
             if save_dialog.OPEN[0]:  # уже открыто другое окно сохранения — подождём своей очереди
                 app.root.after(400, lambda: ask(None))
                 return
-            kind = "ios" if self.kind == "ios" else "airplay"
+            kind = "ios" if self.kind == "ios" else "airplay"  # iPhone по кабелю на Windows — как по Wi-Fi: mp4/mkv
             slug = re.sub(r"[^\w-]+", "_", self.label).strip("_")[:30] or "iPhone"
             name = f"{APP}_{slug}_" + datetime.datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
             folder = save_dialog.last_dir(default_video_dir())
@@ -1108,7 +1129,9 @@ class ExtDevice:
             except Exception:  # noqa
                 pass
             self.jobs.put(None)
-        threading.Thread(target=work, daemon=True).start()
+        t = threading.Thread(target=work, daemon=True)
+        t.start()
+        return t
 
 
 def activate_pid(pid):
@@ -1201,7 +1224,7 @@ class ExtPanel(tk.Toplevel):
         if self.embedded:
             self.withdraw()
         # iPhone по Wi-Fi с картинкой в Takeone: это уже не пульт, а окно трансляции, как у Android
-        self.rx = getattr(x.engine, "rtp", None) if x.kind == "airplay" else None
+        self.rx = getattr(x.engine, "rtp", None) if x.kind in ("airplay", "iosusb") else None
         self.video = self.rx is not None
         self.title(f"{x.label} — {APP}" if self.video else "Пульт записи iPhone")
         self.resizable(False, False)
@@ -1343,7 +1366,9 @@ class ExtPanel(tk.Toplevel):
             if (img.width, img.height) == tuple(self.rx.target or ()):
                 self._photo = ImageTk.PhotoImage(img, master=self.cv)
                 self.cv.itemconfigure(self.img_item, image=self._photo)
-        if not seq:
+        if hasattr(self.x.engine, "view_message"):  # iPhone по кабелю на Windows — текст знает движок
+            msg = self.x.engine.view_message(seq)
+        elif not seq:
             msg = self.WAIT_TEXT.format(name=self.x.engine.name)
         elif time.monotonic() - self.rx.last_frame > 10 and not self.x.engine.client_connected():
             msg = "iPhone перестал транслировать.\n\nВключите снова: Пункт управления → Повтор экрана → " \
@@ -1464,7 +1489,8 @@ class ExtPanel(tk.Toplevel):
             if not self.sw_mode.winfo_ismapped():
                 self.sw_mode.pack(side="right", padx=(6, 4), after=self.b_close)
             self.sw_mode.set(n, together, not rec, "iPhone")
-        label = self.x.label if self.x.kind == "ios" or self.x.ready() else f"Ждёт iPhone · «{self.x.engine.name}»"
+        label = (self.x.label if self.x.kind in ("ios", "iosusb") or self.x.ready()
+                 else f"Ждёт iPhone · «{self.x.engine.name}»")
         if self.name.cget("text") != label:
             self.name.configure(text=label)
             if self.video:
@@ -1560,6 +1586,8 @@ class App:
         self.dev_android = []   # [{id, kind, title, sub, ready}]
         self.dev_ios = []
         self.ios_error = None
+        self.dev_iosusb = []    # iPhone по кабелю на Windows (бета)
+        self.iosusb_error = None
         self.selected = []      # id отмеченных устройств
         self.rows = []
         self.android_wins = []
@@ -1587,6 +1615,8 @@ class App:
         self.win_size = tk.StringVar(value=win_size if win_size in WIN_SIZES else "Большой")
         self.ap_window = tk.BooleanVar(value=bool(cfg.get("ap_window", True)))
         self.show_touches = tk.BooleanVar(value=bool(cfg.get("show_touches", False)))
+        self.iosusb_beta = tk.BooleanVar(value=bool(cfg.get("iosusb_beta", False)) and IOSUSB_PLATFORM)
+        IOSUSB_WATCH[0] = self._iosusb_on()
         self.dock_events = queue.Queue()  # клики по иконкам окон Android в Dock (см. DockIcon)
         self._seen_devs = {}              # что было подключено при прошлом поиске (по видам) — найти новое
         self._pending_open, self._pending_note = [], None  # новые устройства, ждущие открытия
@@ -1890,6 +1920,11 @@ class App:
         self._toggle_row(mo, "iPhone по Wi-Fi — в окне Takeone",
                          "Кнопки записи прямо в окне, как у Android. Выключите, если картинки нет: "
                          "тогда её покажет окно UxPlay с отдельным пультом", self.ap_window, self.save_settings)
+        if IOSUSB_PLATFORM:
+            self._toggle_row(mo, "iPhone по кабелю (бета)",
+                             "Без приложения на iPhone: нужны iOS 27 или новее, «Режим разработчика» и Apple Mobile "
+                             "Device Support. Выключено — Takeone работает как раньше", self.iosusb_beta,
+                             self._iosusb_changed)
         ui.label(mo, "Имя приёмника для iPhone по Wi-Fi", 12, C["text2"]).pack(anchor="w", pady=(16, 6))
         self.f_ap = ui.Field(mo, self.ap_name, width=240)
         self.f_ap.pack(anchor="w")
@@ -1984,7 +2019,7 @@ class App:
 
     def devices(self):
         """Все строки списка: Android, iPhone/iPad по кабелю, приёмники Wi-Fi."""
-        out = list(self.dev_android) + list(self.dev_ios)
+        out = list(self.dev_android) + list(self.dev_ios) + (list(self.dev_iosusb) if self._iosusb_on() else [])
         ok = self._airplay_ok()
         for k in range(1, self.ap_slots + 1):
             name = ap_receiver_name(self.ap_name.get(), k)
@@ -2030,6 +2065,9 @@ class App:
         if IS_MAC and self.ios_error and not self.dev_ios:
             ui.label(body, f"iPhone по кабелю: {self.ios_error}", 12, C["muted"], wraplength=self.W - 40,
                      justify="left").pack(anchor="w", padx=12, pady=(8, 4))
+        if self._iosusb_on() and self.iosusb_error and not self.dev_iosusb:
+            ui.label(body, f"iPhone по кабелю (бета): {self.iosusb_error}", 12, C["muted"], wraplength=self.W - 40,
+                     justify="left").pack(anchor="w", padx=12, pady=(8, 4))
         self._sig = self._row_sig()
 
     def _row_sig(self):
@@ -2074,6 +2112,8 @@ class App:
         self._render_rows()
         self.update_buttons()
 
+        want_iosusb = self._iosusb_on()  # переменные Tk — читать только здесь, в главном потоке
+
         def work():
             res = {}
             try:
@@ -2081,6 +2121,8 @@ class App:
             except Exception as e:  # noqa
                 res["android_err"] = str(e)
             self.root.after(0, lambda: self._android_found(res))
+            if want_iosusb:
+                self._iosusb_search(res)
             if IS_MAC:
                 try:
                     res["ios"] = list_ios()
@@ -2134,10 +2176,57 @@ class App:
         self._resume_android(set(ready))
         self._auto_open_new("android", [d["id"] for d in devs], ready)
         if not any(u in ready for u in prev) and not self._open_ids() and ready and \
-                not any(u.startswith("airplay:") or u.startswith("ios:") for u in prev):
+                not any(u.startswith(("airplay:", "ios:", "iosusb:")) for u in prev):
             self.selected = prev + ready[:1]  # по умолчанию — первый готовый телефон
         if res.get("android_err"):
             self.status.set("Android: " + res["android_err"].splitlines()[0])
+        self._render_rows()
+        self.update_buttons()
+
+    # --- iPhone по кабелю на Windows (бета)
+    def _iosusb_on(self):
+        return IOSUSB_PLATFORM and bool(self.iosusb_beta.get())
+
+    def _iosusb_changed(self):
+        IOSUSB_WATCH[0] = self._iosusb_on()
+        self.save_settings()
+        if not self._iosusb_on():
+            self.dev_iosusb, self.iosusb_error = [], None
+            self.selected = [u for u in self.selected if not u.startswith("iosusb:")]
+            self._render_rows()
+            self.update_buttons()
+        else:
+            self.refresh()
+
+    def _iosusb_search(self, res):
+        """Из потока поиска: спросить помощника, какие iPhone подключены кабелем."""
+        import iosusb
+        helper = iosusb.helper_cmd(BIN)
+        if not helper:
+            res["iosusb_err"] = "в этой сборке нет помощника — скачайте сборку с ним"
+        else:
+            try:
+                res["iosusb"] = iosusb.list_devices(helper, os.path.join(LOG_DIR, "iosusb_list.log"))
+            except Exception as e:  # noqa
+                res["iosusb_err"] = str(e).splitlines()[0][:200] if str(e) else type(e).__name__
+        try:
+            self.root.after(0, lambda: self._iosusb_found(res))
+        except (RuntimeError, tk.TclError):
+            pass
+
+    def _iosusb_found(self, res):
+        if not self._iosusb_on():
+            return
+        import iosusb
+        self.iosusb_error = res.get("iosusb_err")
+        devs = []
+        for d in res.get("iosusb", []) or []:
+            ready, sub = iosusb.device_row(d)
+            devs.append({"id": f"iosusb:{d['udid']}", "uid": d["udid"], "kind": "iosusb",
+                         "title": d.get("name") or d.get("model") or "iPhone", "sub": sub, "ready": ready})
+        self.dev_iosusb = devs
+        if not self.iosusb_error:
+            self._auto_open_new("iosusb", [d["id"] for d in devs], [d["id"] for d in devs if d["ready"]])
         self._render_rows()
         self.update_buttons()
 
@@ -2651,7 +2740,7 @@ class App:
                        "win_size": self.win_size.get(), "together": self.together.get(),
                        "sharp": self.sharp.get(), "more_open": self.more_open,
                        "replay_sec": self.replay_sec.get(), "ap_window": self.ap_window.get(),
-                       "show_touches": self.show_touches.get(),
+                       "show_touches": self.show_touches.get(), "iosusb_beta": self.iosusb_beta.get(),
                        "edit_speed": self.editor.speed.get() if getattr(self, "editor", None) else self.edit_speed})
 
     # --- таймер
@@ -2673,7 +2762,7 @@ class App:
                 w.close()
         for uid, x in list(self.ext.items()):
             ls = getattr(x.engine, "lost_since", None)
-            if x.kind == "ios" and getattr(x.engine, "lost", False) and ls and \
+            if x.kind in ("ios", "iosusb") and getattr(x.engine, "lost", False) and ls and \
                     now - ls >= self.UNPLUG_CLOSE_SEC and not rec:
                 self.status.set(f"{x.label} отключён — окно закрыто")
                 self._drop_ext(uid)
@@ -2692,7 +2781,11 @@ class App:
         if seen is None:
             return  # первый поиск после запуска — просто запомнить, что подключено
         new = [u for u in ready_ids if u not in seen and u not in self._open_ids()]
-        same = (lambda u: u.startswith("ios:")) if kind == "ios" else (lambda u: not u.startswith("ios:"))
+        prefixes = ("ios:", "iosusb:")
+        if kind in ("ios", "iosusb"):
+            same = (lambda u, p=kind + ":": u.startswith(p))
+        else:
+            same = (lambda u: not u.startswith(prefixes))
         # из ожидающих убрать только вынутые снова устройства этого же вида (поиск iPhone не трогает Android)
         self._pending_open = [u for u in self._pending_open if not same(u) or u in all_ids] + \
             [u for u in new if u not in self._pending_open]
@@ -2784,10 +2877,12 @@ class App:
             self.save_settings()
         except Exception:  # noqa
             pass
-        for x in list(self.ext.values()):
-            x.close()
+        closing = [(x, x.close()) for x in list(self.ext.values())]
         import android_view
         end = time.monotonic() + 6
+        for x, t in closing:
+            if x.kind == "iosusb" and t is not None:
+                t.join(max(0.1, end - time.monotonic()))
         for t in android_view.STOPPING:  # вернуть телефонам их настройки (показ касаний) до выхода
             t.join(max(0.1, end - time.monotonic()))
         self.root.destroy()

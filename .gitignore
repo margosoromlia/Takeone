@@ -2,3 +2,4 @@ build/
 build-uxplay/
 __pycache__/
 *.spec
+build-iosusb/

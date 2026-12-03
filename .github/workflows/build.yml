@@ -27,6 +27,12 @@ jobs:
         shell: msys2 {0}
         run: bash packaging/bundle_uxplay.sh "$(cygpath -u "$GITHUB_WORKSPACE")/build-uxplay"
 
+      # Бета «iPhone по кабелю»: если помощник не собрался или не прошёл самопроверку — сборка идёт дальше без него
+      - name: Build iPhone USB helper (beta)
+        continue-on-error: true
+        shell: pwsh
+        run: ./packaging/build_iosusb.ps1 -OutDir "$env:GITHUB_WORKSPACE\build-iosusb"
+
       - name: Install Inno Setup
         shell: pwsh
         run: |
@@ -36,7 +42,7 @@ jobs:
 
       - name: Build installer
         shell: pwsh
-        run: ./packaging/build_windows.ps1 -UxplayDir "$env:GITHUB_WORKSPACE\build-uxplay"
+        run: ./packaging/build_windows.ps1 -UxplayDir "$env:GITHUB_WORKSPACE\build-uxplay" -IosUsbDir "$env:GITHUB_WORKSPACE\build-iosusb\ios_usb"
 
       - uses: actions/upload-artifact@v6
         with:

@@ -1,10 +1,11 @@
 ﻿# Сборка Takeone для Windows: папка с программой + установщик Takeone-Setup-<версия>.exe
 #
-#   powershell -ExecutionPolicy Bypass -File packaging\build_windows.ps1 [-UxplayDir build-uxplay]
+#   powershell -ExecutionPolicy Bypass -File packaging\build_windows.ps1 [-UxplayDir build-uxplay] [-IosUsbDir build-iosusb\ios_usb]
 #
 # Нужно: Python 3.10+ (с tkinter), Inno Setup 6. UxPlay (для iPhone по AirPlay) собирается
 # отдельно скриптом bundle_uxplay.sh в MSYS2; без него сборка тоже пройдёт, но без режима AirPlay.
-param([string]$UxplayDir = "")
+# Помощник «iPhone по кабелю (бета)» собирается скриптом build_iosusb.ps1; без него — сборка без беты.
+param([string]$UxplayDir = "", [string]$IosUsbDir = "")
 $ErrorActionPreference = "Stop"
 $ProgressPreference = "SilentlyContinue"
 
@@ -40,6 +41,13 @@ if ($UxplayDir -and (Test-Path (Join-Path $UxplayDir "uxplay.exe"))) {
     Write-Warning "UxPlay не передан — в этой сборке не будет режима iPhone (AirPlay)."
 }
 
+if ($IosUsbDir -and (Test-Path (Join-Path $IosUsbDir "ios_usb.exe"))) {
+    Write-Host "== Помощник iPhone по кабелю (бета) из $IosUsbDir"
+    Copy-Item -Recurse $IosUsbDir (Join-Path $Bin "ios_usb")
+} else {
+    Write-Warning "Помощник iPhone по кабелю не передан — в этой сборке не будет беты «iPhone по кабелю»."
+}
+
 Write-Host "== Иконка"
 python "$Root\packaging\make_icon.py" $Build
 
@@ -48,7 +56,7 @@ python -m PyInstaller --noconfirm --clean --windowed --name Takeone `
     --icon "$Build\icon.ico" `
     --distpath "$Build\dist" --workpath "$Build\work" --specpath $Build `
     --add-data "${Bin};bin" `
-    --paths "$Root\app" --hidden-import android_view --hidden-import ui_kit --hidden-import editor --hidden-import save_dialog --hidden-import app_icon --hidden-import airplay_rtp --hidden-import clipimg --collect-submodules av `
+    --paths "$Root\app" --hidden-import android_view --hidden-import ui_kit --hidden-import editor --hidden-import save_dialog --hidden-import app_icon --hidden-import airplay_rtp --hidden-import clipimg --hidden-import iosusb --collect-submodules av `
     "$Root\app\takeone.py"
 
 Write-Host "== Установщик"
