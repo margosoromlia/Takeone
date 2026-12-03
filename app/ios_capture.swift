@@ -4,6 +4,7 @@
 // Пока экран телефона не меняется, телефон не присылает кадров — тогда в видео держится последний кадр.
 //
 //   ios_capture --list              -> строки "uniqueID<TAB>имя"
+//   ios_capture --dock              -> только иконка в Dock для окна Android (см. runDockIcon)
 //   ios_capture --device <uniqueID> -> окно трансляции; команды в stdin:
 //        start <путь.mov> | pause | resume | stop | quit
 //   Ответы в stdout: ready | started | paused | resumed | stopped | error <текст>
@@ -11,8 +12,11 @@
 //   state <вид> <0|1> <текст> — кнопки записи (вид: idle|recording|paused|saving; 0/1 — можно ли нажать
 //        «запись»; текст — время рядом с кнопками), ответа нет.
 //   mode <сколько открыто> <0|1 вместе> <0|1 можно переключить> — переключатель «Все ×N», ответа нет.
+//   place <x> <y> <ширина> <высота> — поставить окно («Разложить окна»), ответа нет.
 //   Сам по себе пишет: close_request — нажали красную кнопку окна; ui record|pause|stop|together — нажали
-//   кнопку в окне (решает Takeone); noframes / frames — картинки с iPhone нет / снова есть.
+//   кнопку в окне (решает Takeone); noframes / frames — картинки с iPhone нет / снова есть;
+//   size <ширина> <высота> — размер экрана устройства (при первом кадре и при повороте);
+//   lost / back — устройство пропало (вынули кабель) / вернулось.
 //   Окружение: TAKEONE_ICON — иконка для Dock, TAKEONE_WIN_FRAC — доля высоты экрана под окно,
 //   TAKEONE_WIN_INDEX — какое по счёту окно iPhone/iPad (чтобы не открывались друг на друге).
 
@@ -145,12 +149,27 @@ final class Recorder: NSObject, NSWindowDelegate,
     let winFrac: CGFloat
     let winIndex: Int
 
+    // --- устройство заблокировали / оно пропало и вернулось (главный поток)
+    var device: AVCaptureDevice
+    var input: AVCaptureDeviceInput
+    var lost = false                     // устройство пропало — ждём, когда появится снова
+    var quitting = false
+    var restartPending = false
+    var wokeAt: Date?                    // устройство снова доступно — ждём от него кадров
+    var kicked = false                   // захват уже перезапускали после пробуждения
+    var overlayAt: Date?                 // когда показали «нет картинки» посреди трансляции
+    var tick = 0
+    var tokens: [NSObjectProtocol] = []
+    var suspendObs: NSKeyValueObservation?
+    var lastFrameAt = Date.distantPast   // последний кадр (поток q)
+
     init(device: AVCaptureDevice) throws {
         let env = ProcessInfo.processInfo.environment
         winFrac = CGFloat(Double(env["TAKEONE_WIN_FRAC"] ?? "") ?? 0.84)
         winIndex = Int(env["TAKEONE_WIN_INDEX"] ?? "") ?? 0
+        self.device = device
+        self.input = try AVCaptureDeviceInput(device: device)
         super.init()
-        let input = try AVCaptureDeviceInput(device: device)
         session.beginConfiguration()
         if session.canAddInput(input) { session.addInput(input) }
         frames.alwaysDiscardsLateVideoFrames = true
@@ -241,6 +260,8 @@ final class Recorder: NSObject, NSWindowDelegate,
         overlay.font = NSFont.systemFont(ofSize: 15, weight: .medium)
         overlay.frame = NSRect(x: 24, y: (H - barH) / 2 - 100, width: W - 48, height: 200)
         overlay.autoresizingMask = [.width, .minYMargin, .maxYMargin]
+        overlay.drawsBackground = true  // читается и поверх застывшей картинки
+        overlay.backgroundColor = NSColor(calibratedWhite: 0, alpha: 0.72)
         overlay.isHidden = true
         root.addSubview(overlay)
 
@@ -249,6 +270,7 @@ final class Recorder: NSObject, NSWindowDelegate,
         NSApp.activate(ignoringOtherApps: true)
 
         session.startRunning()
+        watchDevice()
         Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
             self?.watchdog()
         }
@@ -318,6 +340,7 @@ final class Recorder: NSObject, NSWindowDelegate,
         frame.origin.x = max(vis.minX, min(frame.origin.x, vis.maxX - frame.width))
         frame.origin.y = max(vis.minY, min(frame.origin.y, vis.maxY - frame.height))
         window.setFrame(frame, display: true, animate: !first)
+        reply("size \(Int(size.width)) \(Int(size.height))")  // Takeone — для «Разложить окна»
         logLine("window \(Int(w))x\(Int(h)) for \(Int(size.width))x\(Int(size.height))")
     }
 
@@ -345,6 +368,7 @@ final class Recorder: NSObject, NSWindowDelegate,
     func gotVideo(_ sb: CMSampleBuffer) {
         guard let px = CMSampleBufferGetImageBuffer(sb) else { return }
         gotFrame = true
+        lastFrameAt = Date()
         lastPixel = px
         let dims = (CVPixelBufferGetWidth(px), CVPixelBufferGetHeight(px))
         if dims != lastDims {
@@ -535,10 +559,144 @@ final class Recorder: NSObject, NSWindowDelegate,
         }
     }
 
-    // Картинка так и не пришла за 4 с — подсказать, что сделать (обычно iPhone заблокирован)
+    // --- блокировка, пропажа и возврат устройства (главный поток).
+    // Раньше после блокировки iPhone картинка в окне так и оставалась тёмной — помогало только переподключение.
+    // Теперь: устройство пропало — ждём и подключаем его снова сами; macOS остановила захват — запускаем снова;
+    // устройство «проснулось», а кадров нет — перезапускаем захват. Запись при этом не прерывается
+    // (пока картинки нет, в видео держится последний кадр).
+    func watchDevice() {
+        let nc = NotificationCenter.default
+        tokens.append(nc.addObserver(forName: .AVCaptureDeviceWasDisconnected, object: nil, queue: .main) { [weak self] n in
+            guard let self = self, let d = n.object as? AVCaptureDevice, d.uniqueID == self.device.uniqueID else { return }
+            self.deviceLost()
+        })
+        tokens.append(nc.addObserver(forName: .AVCaptureDeviceWasConnected, object: nil, queue: .main) { [weak self] n in
+            guard let self = self, self.lost, let d = n.object as? AVCaptureDevice,
+                  d.uniqueID == self.device.uniqueID else { return }
+            self.reattach(d)
+        })
+        tokens.append(nc.addObserver(forName: .AVCaptureSessionRuntimeError, object: session, queue: .main) { [weak self] n in
+            logLine("session error: \(String(describing: n.userInfo?[AVCaptureSessionErrorKey]))")
+            self?.restartSession(after: 1.0)
+        })
+        tokens.append(nc.addObserver(forName: .AVCaptureSessionDidStopRunning, object: session, queue: .main) { [weak self] _ in
+            logLine("session stopped")
+            self?.restartSession(after: 1.0)
+        })
+        observeSuspend()
+    }
+
+    func observeSuspend() {
+        suspendObs = device.observe(\.isSuspended, options: [.new]) { [weak self] d, _ in
+            let s = d.isSuspended
+            DispatchQueue.main.async { self?.suspendedChanged(s) }
+        }
+    }
+
+    func showOverlay(_ text: String) {
+        overlay.stringValue = text
+        overlay.isHidden = false
+        overlayAt = Date()
+        if !noFramesShown {
+            noFramesShown = true
+            reply("noframes")
+        }
+    }
+
+    func suspendedChanged(_ s: Bool) {
+        logLine("device suspended=\(s)")
+        if s {
+            showOverlay("\(device.localizedName): экран заблокирован\n\nРазблокируйте — картинка вернётся сама.")
+        } else {
+            wokeAt = Date()
+            kicked = false
+        }
+    }
+
+    func deviceLost() {
+        if lost { return }
+        lost = true
+        reply("lost")  // Takeone: устройство не считается в «Все ×N», через 10 с без возврата окно закроется
+        logLine("device disconnected")
+        showOverlay("\(device.localizedName) отключился или заблокирован\n\nРазблокируйте его — картинка вернётся сама.\n"
+            + "Не подключите за 10 секунд — окно закроется.")
+    }
+
+    func reattach(_ d: AVCaptureDevice) {
+        do {
+            let inp = try AVCaptureDeviceInput(device: d)
+            session.beginConfiguration()
+            session.removeInput(input)
+            if session.canAddInput(inp) {
+                session.addInput(inp)
+                input = inp
+                device = d
+            } else if session.canAddInput(input) {
+                session.addInput(input)
+            }
+            session.commitConfiguration()
+            logLine("reattached \(d.localizedName)")
+            lost = false
+            reply("back")
+            observeSuspend()
+            wokeAt = Date()
+            kicked = false
+            if !session.isRunning {
+                DispatchQueue.global().async { self.session.startRunning() }
+            }
+        } catch {
+            logLine("reattach failed: \(error)")
+        }
+    }
+
+    func restartSession(after delay: Double) {
+        if restartPending || quitting || lost { return }
+        restartPending = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
+            DispatchQueue.global().async {
+                if !self.quitting && !self.session.isRunning {
+                    logLine("restart session")
+                    self.session.startRunning()
+                }
+                DispatchQueue.main.async { self.restartPending = false }
+            }
+        }
+    }
+
+    // Устройство снова доступно, а кадров нет — захват «залип»: остановить и запустить заново
+    func hardRestart() {
+        if restartPending || quitting { return }
+        logLine("no frames after wake: restarting capture")
+        restartPending = true  // «сессия остановилась» от нашей же остановки — не обрабатывать
+        DispatchQueue.global().async {
+            self.session.stopRunning()
+            if !self.quitting { self.session.startRunning() }
+            DispatchQueue.main.async { self.restartPending = false }
+        }
+    }
+
     func watchdog() {
         guard watchFrames else { return }
-        let got = q.sync { gotFrame }
+        let (got, last) = q.sync { (gotFrame, lastFrameAt) }
+        tick += 1
+        if lost && tick % 2 == 0,
+           let d = screenDevices().first(where: { $0.uniqueID == device.uniqueID && $0.isConnected }) {
+            reattach(d)
+        }
+        if let w = wokeAt, !kicked, !lost, Date().timeIntervalSince(w) > 2.5, last < w {
+            kicked = true
+            hardRestart()
+        }
+        if let at = overlayAt, !lost, last > at {  // картинка снова идёт
+            overlayAt = nil
+            overlay.isHidden = true
+            if noFramesShown {
+                noFramesShown = false
+                reply("frames")
+            }
+            return
+        }
+        // картинка так и не пришла за 4 с после открытия — подсказать, что сделать (обычно iPhone заблокирован)
         let silent = !got && Date().timeIntervalSince(opened) > 4
         if silent && !noFramesShown {
             noFramesShown = true
@@ -547,7 +705,7 @@ final class Recorder: NSObject, NSWindowDelegate,
                 + "Не помогло — выньте кабель, вставьте снова и откройте трансляцию заново."
             overlay.isHidden = false
             reply("noframes")
-        } else if got && noFramesShown {
+        } else if got && noFramesShown && overlayAt == nil {
             noFramesShown = false
             overlay.isHidden = true
             reply("frames")
@@ -614,6 +772,15 @@ final class Recorder: NSObject, NSWindowDelegate,
                 : "Выключено: «запись» пишет только это устройство. Включите — все \(n) в одно видео"
             modeSwitch.toolTip = can ? tip : tip + " (переключить можно после остановки записи)"
             modeLabel.toolTip = modeSwitch.toolTip
+        case "place":  // «Разложить окна»: рамка окна x y ширина высота, от левого верхнего угла главного экрана
+            let p = line.split(separator: " ").compactMap { Double($0) }
+            guard p.count == 4, let mainH = NSScreen.screens.first?.frame.height else { return }
+            if window.isMiniaturized { window.deminiaturize(nil) }
+            let f = NSRect(x: CGFloat(p[0]), y: mainH - CGFloat(p[1]) - CGFloat(p[3]),
+                           width: CGFloat(p[2]), height: CGFloat(p[3]))
+            placed = true
+            window.setFrame(f, display: true, animate: true)
+            window.orderFront(nil)
         case "show":  // вернуть свёрнутое окно (без ответа)
             if window.isMiniaturized { window.deminiaturize(nil) }
             window.makeKeyAndOrderFront(nil)
@@ -622,6 +789,7 @@ final class Recorder: NSObject, NSWindowDelegate,
             let sem = DispatchSemaphore(value: 0)
             q.async { self.finishRecording { _ in sem.signal() } }
             _ = sem.wait(timeout: .now() + 8)
+            quitting = true
             session.stopRunning()
             exit(0)
         default:
@@ -630,8 +798,50 @@ final class Recorder: NSObject, NSWindowDelegate,
     }
 }
 
+// ------------------------------------------------------------------ иконка в Dock для окна Android
+// Окна Android — часть самой Takeone, а у программы в Dock одна иконка. Чтобы у каждой трансляции Android
+// была своя иконка (как у окна iPhone), Takeone запускает этот же хелпер с --dock: окна у него нет,
+// только иконка. Клик по ней (или Cmd+Tab на неё) — пишем «show», Takeone показывает своё окно Android.
+// «Завершить» в меню иконки — «close_request» (решает Takeone). Takeone закрыл stdin / прислал quit — выходим.
+final class DockDelegate: NSObject, NSApplicationDelegate {
+    let started = Date()
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        reply("show")
+        return false
+    }
+    func applicationDidBecomeActive(_ notification: Notification) {
+        if Date().timeIntervalSince(started) > 1.5 { reply("show") }  // при запуске не дёргать окно
+    }
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        reply("close_request")
+        return .terminateCancel
+    }
+}
+
+func runDockIcon() -> Never {
+    let dockApp = NSApplication.shared
+    dockApp.setActivationPolicy(.regular)
+    if let iconPath = ProcessInfo.processInfo.environment["TAKEONE_ICON"],
+       let icon = NSImage(contentsOfFile: iconPath) {
+        dockApp.applicationIconImage = icon
+    }
+    let delegate = DockDelegate()
+    dockApp.delegate = delegate
+    DispatchQueue.global().async {
+        while let line = readLine() {
+            if line.trimmingCharacters(in: .whitespacesAndNewlines) == "quit" { exit(0) }
+        }
+        exit(0)  // Takeone закрылся — иконку убрать
+    }
+    dockApp.run()
+    exit(0)
+}
+
 // ------------------------------------------------------------------ main
 let args = CommandLine.arguments
+if args.contains("--dock") {
+    runDockIcon()
+}
 enableScreenCaptureDevices()
 
 if args.contains("--list") {

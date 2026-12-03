@@ -189,6 +189,9 @@ ICONS = {
     "mark_in": [("line", [(10, 4), (6, 4), (6, 20), (10, 20)], 2.2), ("poly", [(11, 8), (18, 12), (11, 16)])],
     "mark_out": [("line", [(14, 4), (18, 4), (18, 20), (14, 20)], 2.2), ("poly", [(13, 8), (6, 12), (13, 16)])],
     "undo": [("arc", 13, 13, 7, 270, 230, 2), ("line", [(4.5, 6), (5.5, 11), (10.5, 9.8)], 2)],
+    "record": [("circle", 12, 12, 8.4, 1.9), ("circle", 12, 12, 5.0, None)],
+    "tile": [("rrect", 2.5, 4.5, 8.5, 19.5, 1.8, 1.8), ("rrect", 10, 4.5, 15.5, 19.5, 1.8, 1.8),
+             ("rrect", 17, 4.5, 22, 19.5, 1.8, 1.8)],
 }
 
 
@@ -540,7 +543,8 @@ class _Canvas(tk.Canvas):
 
 
 class IconButton(_Canvas):
-    """Квадратная кнопка с иконкой. tone: "" — обычная, "raised" — с подложкой, "warn" — янтарная."""
+    """Квадратная кнопка с иконкой. tone: "" — обычная, "raised" — с подложкой, "warn" — янтарная,
+    "rec" — с подложкой и красной иконкой (кнопка записи)."""
     SIZE = 36
     GLYPH = 20
 
@@ -575,7 +579,7 @@ class IconButton(_Canvas):
         s, g = self.s, self.g
         fill, color = None, C["text"]
         if self.enabled:
-            raised = self.tone in ("raised", "warn")
+            raised = self.tone in ("raised", "warn", "rec")
             if self.pressed:
                 fill = C["press"]
             elif self.hover:
@@ -584,6 +588,8 @@ class IconButton(_Canvas):
                 fill = C["hover"]
             if self.tone == "warn":
                 color = C["amber_text"]
+            elif self.tone == "rec":
+                color = C["red"]
         else:
             color = C["dim"]
         shapes = box(0, 0, s, s, 9, fill) + icon_shapes(self.icon, (s - g) / 2, (s - g) / 2, g, color)
@@ -827,9 +833,9 @@ class Segmented(_Canvas):
 class Toggle(_Canvas):
     W, H = 40, 24
 
-    def __init__(self, parent, variable, command=None, bg=None):
+    def __init__(self, parent, variable, command=None, bg=None, style=None):
         super().__init__(parent, self.W, self.H, bg)
-        self.var, self.command, self.enabled = variable, command, True
+        self.var, self.command, self.enabled, self.style = variable, command, True, style
         variable.trace_add("write", lambda *a: self._draw())
         self.bind("<ButtonRelease-1>", lambda e: self.toggle())
         self._draw()
@@ -849,14 +855,23 @@ class Toggle(_Canvas):
     def _draw(self):
         W, H = self.W, self.H
         on = bool(self.var.get())
-        if not self.enabled:
+        if self.style == "mac":  # как переключатель macOS в тёмной теме — в окнах трансляций
+            if not self.enabled:
+                track, knob = C["elev"], C["dim"]
+            elif on:
+                track, knob = "#6A6D7A", "#FFFFFF"
+            else:
+                track, knob = C["field_line"], "#B9BCC8"
+        elif not self.enabled:
             track, knob = C["elev"], C["dim"]
         elif on:
             track, knob = C["light"], C["on_light"]
         else:
             track, knob = C["field_line"], C["muted"]
         kx = W - 3 - 9 if on else 3 + 9
-        paint(self, W, H, box(0, 0, W, H, H / 2, track) + [("circle", kx, H / 2, 9, knob, None)])
+        r = H / 2  # полоса — два круга и прямоугольник между ними: края всегда круглые
+        paint(self, W, H, [("circle", r, r, r, track, None), ("circle", W - r, r, r, track, None)]
+              + box(r, 0, W - r, H, 0, track) + [("circle", kx, H / 2, 9, knob, None)])
         self.configure(cursor="")
 
 
@@ -871,7 +886,7 @@ class ModeSwitch(tk.Frame):
         self.var = tk.BooleanVar(value=False)
         self.lbl = label(self, "Все", 12, C["text2"], weight="semibold", bg=bg)
         self.lbl.pack(side="left", padx=(0, 6))
-        self.tg = Toggle(self, self.var, self._flip, bg=bg)
+        self.tg = Toggle(self, self.var, self._flip, bg=bg, style="mac")
         self.tg.pack(side="left")
         self.lbl.bind("<ButtonRelease-1>", lambda e: self.tg.toggle())
         for w in (self.lbl, self.tg):

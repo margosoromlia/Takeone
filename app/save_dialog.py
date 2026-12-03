@@ -10,7 +10,7 @@ import ui_kit as ui
 from ui_kit import C
 
 PREFS = os.path.join(os.path.expanduser("~"), ".takeone", "save_prefs.json")
-FORMATS = {"android": ("mp4", "mkv"), "airplay": ("mp4", "mkv"), "ios": ("mp4", "mov"), "edit": ("mp4", "mkv", "mov")}
+FORMATS = {"android": ("mp4", "mkv"), "airplay": ("mp4", "mkv"), "ios": ("mp4", "mov"), "edit": ("mp4", "mkv", "mov", "gif")}
 BAD = re.compile(r'[\\/:*?"<>|\x00-\x1f]')
 
 
@@ -102,7 +102,7 @@ class SaveDialog(tk.Toplevel):
 
         if len(fmts) > 1:
             ui.label(box, "Формат", 12, C["text2"]).pack(anchor="w", pady=(16, 6))
-            labels = {"mp4": "MP4 — для всех", "mkv": "MKV", "mov": "MOV"}
+            labels = {"mp4": "MP4 — для всех", "mkv": "MKV", "mov": "MOV", "gif": "GIF"}
             ui.Segmented(box, [(f, labels.get(f, f.upper())) for f in fmts], self.ext, self._ext_changed,
                          height=36, radius=9).pack(fill="x")
 

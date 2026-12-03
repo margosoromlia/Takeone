@@ -89,3 +89,6 @@ jobs:
         with:
           files: dist/*
           fail_on_unmatched_files: false
+          # тег с дефисом (v1.9.0-beta1) — бета: «Pre-release», не становится «Latest»
+          prerelease: ${{ contains(github.ref_name, '-') }}
+          make_latest: ${{ !contains(github.ref_name, '-') }}

@@ -628,7 +628,8 @@ class EditorPanel(tk.Frame):
         self.time_lbl = ui.label(row, "00:00.00 / 00:00.00", 13, C["text2"], mono=True)
         self.time_lbl.pack(side="left", padx=(8, 0))
         # скорость: и для просмотра, и для сохранения
-        self.speed = tk.StringVar(value="1")
+        sp = str(getattr(self.app, "edit_speed", "1"))
+        self.speed = tk.StringVar(value=sp if sp in ("1", "1.5", "2") else "1")  # скорость — с прошлого раза
         self.seg_speed = ui.Segmented(row, [("1", "1×"), ("1.5", "1,5×"), ("2", "2×")], self.speed,
                                       self._speed_changed, height=28, radius=7, size=12)
         self.seg_speed.configure(width=132)
@@ -906,6 +907,10 @@ class EditorPanel(tk.Frame):
         if self.prev and self.prev.playing:
             self.prev.start_play(self.pos, merge(self.cuts), self.tout, self.speed_k())
         self.changed()
+        try:
+            self.app.save_settings()  # запомнить скорость до следующего раза
+        except Exception:  # noqa
+            pass
 
     def toggle_play(self):
         if not self.prev or self.saving:
@@ -1285,7 +1290,8 @@ class EditorPanel(tk.Frame):
             tmp = tempfile.mkdtemp(prefix="takeone_edit_")
             err = None
             try:
-                android_view.export_cut(ffmpeg, src, dest, segs, limit, progress, tmp, speed=speed)
+                export = android_view.export_gif if dest.lower().endswith(".gif") else android_view.export_cut
+                export(ffmpeg, src, dest, segs, limit, progress, tmp, speed=speed)
             except Exception as e:  # noqa
                 err = str(e).strip().splitlines()[-1][:300] if str(e).strip() else repr(e)
             finally:

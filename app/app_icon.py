@@ -9,6 +9,7 @@ BG = (28, 32, 44, 255)
 LIGHT = (236, 240, 247, 255)
 SCREEN = (58, 66, 88, 255)
 RED = (235, 64, 52, 255)
+INK = (24, 20, 22, 255)
 BLUE = (64, 140, 255, 255)
 GREEN = (61, 200, 120, 255)
 
@@ -23,13 +24,31 @@ def draw(size=1024, badge=None):
     d.rounded_rectangle([300, 170, 724, 854], radius=70, fill=LIGHT)
     d.rounded_rectangle([330, 230, 694, 794], radius=24, fill=SCREEN)
     d.rounded_rectangle([462, 192, 562, 210], radius=9, fill=SCREEN)
-    # точка записи
+    # божья коровка в углу (вместо красной точки записи): красная спинка, чёрная голова, пятнышки
     cx, cy, r = 700, 720, 170
     d.ellipse([cx - r - 22, cy - r - 22, cx + r + 22, cy + r + 22], fill=BG)
-    d.ellipse([cx - r, cy - r, cx + r, cy + r], fill=RED)
+    _ladybug(d, cx, cy, r)
     if badge:
         _badge(d, badge)
     return img if size == S else img.resize((size, size), Image.LANCZOS)
+
+
+def _ladybug(d, cx, cy, r):
+    def ell(x, y, rx, ry, fill):
+        d.ellipse([cx + x - rx, cy + y - ry, cx + x + rx, cy + y + ry], fill=fill)
+    lw = max(2, int(0.045 * r))
+    for sx in (-1, 1):                                            # усики
+        d.line([cx + sx * 0.16 * r, cy - 0.86 * r, cx + sx * 0.36 * r, cy - 1.08 * r], fill=LIGHT, width=lw)
+    d.ellipse([cx - 0.48 * r, cy - 0.98 * r, cx + 0.48 * r, cy - 0.24 * r], fill=INK,
+              outline=LIGHT, width=lw)                            # голова (светлый контур — видна на тёмном фоне)
+    ell(0, 0.12 * r, 0.86 * r, 0.86 * r, RED)                     # спинка
+    d.line([cx, cy - 0.5 * r, cx, cy + 0.98 * r], fill=INK, width=int(0.07 * r))  # между крыльями
+    for sx in (-1, 1):                                            # пятнышки
+        ell(sx * 0.44 * r, -0.12 * r, 0.16 * r, 0.16 * r, INK)
+        ell(sx * 0.5 * r, 0.36 * r, 0.15 * r, 0.15 * r, INK)
+        ell(sx * 0.24 * r, 0.72 * r, 0.12 * r, 0.12 * r, INK)
+        ell(sx * 0.19 * r, -0.66 * r, 0.075 * r, 0.075 * r, (255, 255, 255, 255))  # глаза
+    ell(-0.5 * r, -0.28 * r, 0.12 * r, 0.07 * r, (255, 150, 140, 255))  # блик
 
 
 def _badge(d, kind):
@@ -58,7 +77,7 @@ def _badge(d, kind):
 
 def ensure_png(folder, badge=None, size=512):
     """Нарисовать иконку в PNG (один раз) и вернуть путь."""
-    path = os.path.join(folder, f"icon_{badge or 'app'}_v1.png")
+    path = os.path.join(folder, f"icon_{badge or 'app'}_v2.png")  # v2 — с божьей коровкой
     if not os.path.exists(path):
         os.makedirs(folder, exist_ok=True)
         draw(size, badge).save(path)

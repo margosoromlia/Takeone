@@ -12,6 +12,7 @@ import collections
 import datetime
 import os
 import random
+import re
 import shutil
 import socket
 import struct
@@ -410,6 +411,29 @@ class AndroidLink:
     def reset_video(self):
         self.send(bytes([MSG_RESET_VIDEO]))
 
+    def get_show_touches(self):
+        """Показ касаний (белые точки) в настройках разработчика телефона: True / False / None — не узнать."""
+        try:
+            return self._adb("shell", "settings get system show_touches", timeout=8).strip() == "1"
+        except (RuntimeError, OSError, subprocess.TimeoutExpired):
+            return None
+
+    def set_show_touches(self, on):
+        try:
+            self._adb("shell", f"settings put system show_touches {1 if on else 0}", timeout=8)
+            return True
+        except (RuntimeError, OSError, subprocess.TimeoutExpired):
+            return False
+
+    def screen_state(self):
+        """Экран телефона: "Awake" — включён, "Asleep"/"Dozing"/"Dreaming" — погас; None — не узнать."""
+        try:
+            out = self._adb("shell", "dumpsys power | grep -m1 mWakefulness=", timeout=6)
+        except (RuntimeError, OSError, subprocess.TimeoutExpired):
+            return None
+        m = re.search(r"mWakefulness=(\w+)", out)
+        return m.group(1) if m else None
+
     def key(self, keycode):
         self.send(msg_key(ACTION_DOWN, keycode) + msg_key(ACTION_UP, keycode))
 
@@ -676,8 +700,12 @@ class Timeline:
 class Recorder:
     """Пауза = пакеты не пишутся. Каждый отрезок начинается с ключевого кадра (окно просит телефон
     выдать его сразу). Один телефон: после паузы время «сшивается» встык. Несколько телефонов:
-    каждый отрезок привязывается к общим часам Timeline, чтобы экраны шли синхронно."""
+    каждый отрезок привязывается к общим часам Timeline, чтобы экраны шли синхронно.
+    Удержание (hold): экран телефона погас — кадры не пишутся, но время идёт, в видео стоит последний кадр.
+    Пакеты пишутся в файл с задержкой DELAY: когда окно узнаёт, что экран погас (это видно не сразу),
+    уже пришедшие чёрные кадры ещё не записаны — их можно выбросить, и последним кадром останется экран."""
     FRAME_US = 16_667
+    DELAY = 1.2
 
     def __init__(self, path, size, audio_asc, timeline=None):
         self.path, self._size, self.asc, self.timeline = path, size, audio_asc, timeline
@@ -691,6 +719,10 @@ class Recorder:
         self.audio_from = None
         self.prev_pts = None
         self.gap = self.FRAME_US  # реальный интервал между кадрами
+        self.queue = collections.deque()  # ещё не записанное: (время прихода, вид, …)
+        self.held = False
+        self.hold_start = None
+        self.hold_us = 0.0
 
     @property
     def size(self):
@@ -702,52 +734,103 @@ class Recorder:
 
     def pause(self):
         with self.lock:
+            self._flush()  # всё до паузы — в файл
             self.active = False
+            if self.hold_start is not None:  # время паузы в видео не попадает — удержание тоже не считаем
+                self.hold_us += (time.monotonic() - self.hold_start) * 1e6
+                self.hold_start = None
 
     def resume(self):
         with self.lock:
             self.active, self.waiting_key = True, True
+            if self.held:
+                self.hold_start = time.monotonic()
+
+    def hold(self, on, since=None):
+        """Экран телефона погас (on=True; since — когда пришёл первый чёрный кадр) / снова включился.
+        Пока погашен — кадры не пишутся, но время в видео идёт: остаётся последний кадр экрана."""
+        with self.lock:
+            if on == self.held:
+                return
+            now = time.monotonic()
+            if on:
+                if since is not None:  # чёрные кадры, пришедшие до того, как это заметили, — не писать
+                    while self.queue and self.queue[-1][0] >= since:
+                        self.queue.pop()
+                self._flush()
+                self.held = True
+                self.hold_start = (since if since is not None and since < now else now) if self.active else None
+            else:
+                self.held = False
+                if self.hold_start is not None:
+                    self.hold_us += (now - self.hold_start) * 1e6
+                self.hold_start = None
+                self.waiting_key = True  # дальше — с ближайшего опорного кадра (окно его попросит)
 
     def video(self, data, pts, key, config):
         with self.lock:
             if self.prev_pts is not None and 1000 <= pts - self.prev_pts <= 100_000:
                 self.gap = pts - self.prev_pts
             self.prev_pts = pts
-            if not self.active:
+            if not self.active or self.held:
                 return
-            if self.waiting_key:
-                if not key:
-                    return
-                if self.mkv is None:
-                    avcc = avcc_from_config(config)
-                    if avcc is None:
-                        return
-                    w, h = self.size
-                    self.mkv = MkvWriter(self.path, avcc, w, h, self.asc)
-                base = 0 if self.last_rec is None else self.last_rec + self.gap
-                if self.timeline is not None:
-                    base = max(base, self.timeline.now_us())
-                if self.first_us is None:
-                    self.first_us = base
-                self.offset = pts - base
-                self.audio_from = pts
-                self.waiting_key = False
-            rec = pts - self.offset
-            if self.last_rec is not None and rec <= self.last_rec:
-                return
-            self.mkv.video(rec, key, data)
-            self.last_rec = rec
+            now = time.monotonic()
+            tl = self.timeline.now_us() if self.timeline is not None else None
+            self.queue.append((now, "v", data, pts, key, config, tl))
+            self._flush(now - self.DELAY)
 
     def audio(self, data, pts):
         with self.lock:
-            if not self.active or self.waiting_key or self.mkv is None or pts < self.audio_from:
+            if not self.active or self.held:
                 return
-            rec = pts - self.offset
-            if rec >= 0:
-                self.mkv.audio(rec, data)
+            now = time.monotonic()
+            self.queue.append((now, "a", data, pts))
+            self._flush(now - self.DELAY)
+
+    def _flush(self, upto=None):
+        q = self.queue
+        while q and (upto is None or q[0][0] <= upto):
+            item = q.popleft()
+            if item[1] == "v":
+                self._write_video(*item[2:])
+            else:
+                self._write_audio(*item[2:])
+
+    def _write_video(self, data, pts, key, config, tl):
+        if self.waiting_key:
+            if not key:
+                return
+            if self.mkv is None:
+                avcc = avcc_from_config(config)
+                if avcc is None:
+                    return
+                w, h = self.size
+                self.mkv = MkvWriter(self.path, avcc, w, h, self.asc)
+            base = 0 if self.last_rec is None else self.last_rec + int(max(self.gap, self.hold_us))
+            self.hold_us = 0.0
+            if tl is not None:
+                base = max(base, tl)
+            if self.first_us is None:
+                self.first_us = base
+            self.offset = pts - base
+            self.audio_from = pts
+            self.waiting_key = False
+        rec = pts - self.offset
+        if self.last_rec is not None and rec <= self.last_rec:
+            return
+        self.mkv.video(rec, key, data)
+        self.last_rec = rec
+
+    def _write_audio(self, data, pts):
+        if self.waiting_key or self.mkv is None or pts < self.audio_from:
+            return
+        rec = pts - self.offset
+        if rec >= 0:
+            self.mkv.audio(rec, data)
 
     def stop(self):
         with self.lock:
+            self._flush()
             self.active = False
             if self.mkv:
                 self.mkv.close()
@@ -1030,6 +1113,29 @@ def fit_file(ffmpeg, src, dest, limit_mb, progress, tmpdir):
     encode(ffmpeg, ["-i", src], vf, dest, dur, limit_mb, has_audio, progress, tmpdir)
 
 
+def export_gif(ffmpeg, src, dest, segments, limit_mb, progress, tmpdir, speed=1.0):
+    """Монтаж → GIF (вставить в Slack, YouTrack, документ): сначала склейка кусков с учётом скорости,
+    потом GIF со своей палитрой (цвета без полос). Без звука, бесконечный повтор.
+    Не влезает в лимит размера — меньше ширина и реже кадры (до 5 попыток)."""
+    mid = os.path.join(tmpdir, "gif_src.mp4")
+    export_cut(ffmpeg, src, mid, segments, None, lambda f, *a: progress(0.5 * f), tmpdir, speed=speed)
+    _, w, h = probe(ffmpeg, mid)
+    width, fps, tries = min(480, w or 480) & ~1, 12, 5
+    for i in range(tries):
+        graph = (f"[0:v]fps={fps},scale={width}:-2:flags=lanczos,split[a][b];"
+                 "[a]palettegen=max_colors=128:stats_mode=diff[p];"
+                 "[b][p]paletteuse=dither=bayer:bayer_scale=4:diff_mode=rectangle[g]")
+        r = _run([ffmpeg, "-y", "-hide_banner", "-loglevel", "error", "-i", mid, "-filter_complex", graph,
+                  "-map", "[g]", "-loop", "0", dest], timeout=3600)
+        if r.returncode:
+            raise RuntimeError("ffmpeg (GIF): " + (r.stderr or "").strip()[-600:])
+        progress(0.5 + 0.5 * (i + 1) / tries)
+        if not limit_mb or os.path.getsize(dest) <= limit_mb * 1_000_000 or width <= 160:
+            break
+        width, fps = max(160, int(width * 0.75) & ~1), max(6, fps - 2)
+    progress(1.0)
+
+
 def export_cut(ffmpeg, src, dest, segments, limit_mb, progress, tmpdir, speed=1.0):
     """Монтаж: склеить куски [(начало, конец), …] исходного видео в один файл.
     Каждый кусок читается с точной перемоткой (-ss перед -i при перекодировании — с точностью до кадра),
@@ -1107,12 +1213,15 @@ def save_clip(ffmpeg, src, dest, head, duration, limit_mb, progress, tmpdir):
 
 
 # --- оформление (общий набор виджетов «Студийный графит») ---------------------------------
-from ui_kit import (C, IconButton, RecPill, Button, ModeSwitch, box, paint, font, measure, icon_shapes, shortcut,  # noqa: E402
+from ui_kit import (C, IconButton, Button, ModeSwitch, box, paint, font, measure, icon_shapes, shortcut,  # noqa: E402
                     fmt_hms, plural)
 
 TOP_H, BOT_H = 44, 38  # тоньше панели — больше места под экран телефона
-MIN_W = 376  # уже нельзя: не влезут кнопки верхней панели (с переключателем «Все ×N»)
+MIN_W = 320  # уже нельзя: не влезут кнопки (скриншот и звук — внизу, поэтому окно = ширина экрана телефона)
 TITLE_H = 28 if IS_MAC else 32  # заголовок окна, который рисует система
+
+
+STOPPING = []  # потоки закрытия окон телефонов (дожидаемся при выходе из программы)
 
 
 def _shown(w):
@@ -1236,6 +1345,7 @@ class RecordGroup:
         self.on_done = None         # сообщить главному окну: (текст, папка)
         self.replay_sec = 30        # «последние N секунд»
         self._replay_busy = False
+        self._ended_files = []      # (файл, размер, начало) телефонов, отключившихся посреди общей записи
 
     @property
     def multi(self):
@@ -1341,6 +1451,7 @@ class RecordGroup:
             x.join_offset = 0.0
             x.ext_start()
         self._joined = 0
+        self._ended_files = []
         self.state, self.elapsed, self.since = "recording", 0.0, time.monotonic()
         self.refresh()
         self.toast("Общая запись началась" if self.multi_rec else "Запись началась")
@@ -1376,7 +1487,7 @@ class RecordGroup:
         if self.since is not None:
             self.elapsed += time.monotonic() - self.since
             self.since = None
-        out = []
+        out, self._ended_files = list(self._ended_files), []  # куски отключившихся посреди записи телефонов
         for w in self.members:
             rec, w.recorder = w.recorder, None
             if rec is not None and rec.stop():
@@ -1621,8 +1732,21 @@ class RecordGroup:
             self.on_done(msg, folder)
 
     def member_ended(self, w):
-        if self.state in ("recording", "paused"):
+        """Телефон отключился посреди записи. Если пишутся и другие устройства — запись продолжается:
+        его кусок заканчивается здесь (в общем видео дальше держится его последний кадр). Если он был
+        единственным — запись останавливается и предлагается сохранить, как раньше."""
+        if self.state not in ("recording", "paused"):
+            return
+        others = [m for m in self.members if m is not w and m.ended is None and m.recorder is not None]
+        if not others and not self.rec_extras:
             self.stop(parent=w)
+            return
+        rec, w.recorder = w.recorder, None
+        if rec is not None and rec.stop():
+            self._ended_files.append((rec.path, rec.size, (rec.first_us or 0) / 1e6 if rec.timeline else 0.0))
+        self.refresh()
+        self.toast(f"{w.link.device_name} отключился — запись остальных продолжается, "
+                   "у него в видео до конца останется последний кадр")
 
 
 # --- окно телефона -------------------------------------------------------------------------
@@ -1672,10 +1796,17 @@ class DeviceWindow(tk.Toplevel):
         self.audio_none = None
         self.input_warned = False
         self.got_frame = self.noframe_warned = self.noframe_shown = False
+        self._screen = self._screen_prev = None       # экран телефона: включён / погас (см. _check_screen)
+        self._woke_at = self._black_since = None
+        self._resets, self._last_reset = 0, 0.0
+        self._black_t, self._black_seq = None, -1  # когда пошли чёрные кадры (для удержания записи)
+        self._touch_orig = self._touch_now = None  # показ касаний: как было у телефона / как поставили мы
+        self._touch_lock = threading.Lock()
         link.run(self._on_session, self._on_video, self._on_audio_config, self._on_audio, self._on_ended,
                  self._on_audio_none)
         self.after(10, self._tick)
         self.after(1000, self._watch_log)
+        threading.Thread(target=self._screen_watch, daemon=True).start()
 
     # --- построение окна
     def _build(self):
@@ -1684,23 +1815,22 @@ class DeviceWindow(tk.Toplevel):
         top.pack(side="top", fill="x")
         top.pack_propagate(False)
         tk.Frame(self, bg=C["line"], height=1).pack(side="top", fill="x")
-        left = tk.Frame(top, bg=bar)
-        left.pack(side="left", padx=(10, 0), pady=(TOP_H - RecPill.H) // 2)
-        self.pill = RecPill(left, self._rec_click, bg=bar)
-        self.pill.pack(side="left")
-        self.b_pause = IconButton(left, "pause", lambda: self.group.toggle_pause(), "Пауза  (Ctrl+P)", bg=bar)
-        self.b_stop = IconButton(left, "stop", self.stop_rec, "Остановить и сохранить  (Ctrl+S)", bg=bar)
-        self.b_pause.pack(side="left", padx=(4, 0))
-        self.b_stop.pack(side="left", padx=(4, 0))
+        # Сверху — как в окне iPhone: значки записи, паузы и стопа, рядом время; справа «Все ×N»
         right = tk.Frame(top, bg=bar)
-        right.pack(side="right", padx=(0, 8))
-        self.b_sound = IconButton(right, "sound", self.toggle_sound, "Звук на компьютере  (Ctrl+M)", bg=bar)
-        self.b_shot = IconButton(right, "camera", self.screenshot, "Скриншот  (Ctrl+Shift+S)", bg=bar)
-        self.b_sound.pack(side="right")
-        self.b_shot.pack(side="right", padx=(0, 2))
-        # «все вместе / только этот» — видна, когда открыто больше одного устройства (см. mode_hook)
+        right.pack(side="right", padx=(0, 10))
+        # «все вместе / только этот» — виден, когда открыто больше одного устройства (см. mode_hook)
         self.sw_mode = ModeSwitch(right, self._mode_click, bg=bar)
         self.mode_hook = None  # (состояние() -> (сколько открыто, вместе?, идёт запись?), переключить())
+        left = tk.Frame(top, bg=bar)
+        left.pack(side="left", padx=(8, 0), pady=(TOP_H - IconButton.SIZE) // 2)
+        self.b_rec = IconButton(left, "record", self._rec_click, "Начать запись  (Ctrl+R)", bg=bar)
+        self.b_pause = IconButton(left, "pause", lambda: self.group.toggle_pause(), "Пауза  (Ctrl+P)", bg=bar)
+        self.b_stop = IconButton(left, "stop", self.stop_rec, "Остановить и сохранить  (Ctrl+S)", bg=bar)
+        for b in (self.b_rec, self.b_pause, self.b_stop):
+            b.pack(side="left", padx=(0, 4))
+        self.time_lbl = tk.Label(top, text="Запись", bg=bar, fg=C["text2"], font=font(13, "semibold"),
+                                 anchor="w", bd=0, highlightthickness=0)
+        self.time_lbl.pack(side="left", padx=(4, 6), fill="x", expand=True)
 
         bottom = tk.Frame(self, bg=bar, height=BOT_H)
         bottom.pack(side="bottom", fill="x")
@@ -1718,9 +1848,18 @@ class DeviceWindow(tk.Toplevel):
         for icon, code, tip in (("back", KEY_BACK, "Назад  (Esc, правая кнопка мыши)"),
                                 ("home", KEY_HOME, "Домой  (средняя кнопка мыши)"),
                                 ("recents", KEY_APP_SWITCH, "Недавние приложения")):
-            b = IconButton(nav, icon, lambda c=code: self.link.key(c), tip, bg=bar)
-            b.pack(side="left", padx=12)
+            b = IconButton(nav, icon, lambda c=code: self.link.key(c), tip, bg=bar, size=34)
+            b.pack(side="left", padx=7)
             self.nav_buttons.append(b)
+        # скриншот и звук — справа внизу (сверху им тесно в узком окне)
+        tools = tk.Frame(bottom, bg=bar)
+        tools.place(relx=1.0, x=-6, rely=0.5, anchor="e")
+        self.b_shot = IconButton(tools, "camera", self.screenshot, "Скриншот — сохранить и скопировать  (Ctrl+Shift+S)",
+                                 bg=bar, size=32, glyph=19)
+        self.b_sound = IconButton(tools, "sound", self.toggle_sound, "Звук на компьютере  (Ctrl+M)", bg=bar,
+                                  size=32, glyph=19)
+        self.b_shot.pack(side="left")
+        self.b_sound.pack(side="left", padx=(2, 0))
 
         self.canvas = tk.Canvas(self, bg=C["video"], highlightthickness=0, bd=0, width=MIN_W, height=640)
         self.canvas.pack(side="top", fill="both", expand=True)
@@ -1730,6 +1869,7 @@ class DeviceWindow(tk.Toplevel):
         self._frame_state = None
         self._save_info = None
         self._disc_btn = None
+        self._bar_text = None
         self._update_controls()
 
     def set_group(self, group):
@@ -1821,7 +1961,7 @@ class DeviceWindow(tk.Toplevel):
                 self.sw_mode.pack_forget()
             return
         if not self.sw_mode.winfo_ismapped():
-            self.sw_mode.pack(side="right", padx=(0, 10), after=self.b_shot)
+            self.sw_mode.pack(side="right")
         self.sw_mode.set(n, together, not rec)
 
     def _rec_click(self):
@@ -1838,17 +1978,23 @@ class DeviceWindow(tk.Toplevel):
         s = g.state
         alive = self.ended is None
         t = fmt_hms(g.time())
-        both = (f" ×{sum(1 for m in g.members if m.recorder) + len(g.rec_extras)}"
-                if g.multi_rec and s in ("recording", "paused") else "")
+        k = sum(1 for m in g.members if m.recorder) + len(g.rec_extras)
+        both = f" · все {k}" if g.multi_rec and s in ("recording", "paused") and k > 1 else ""
+        # как в окне iPhone: значок записи + текст рядом (время — красным, пауза — янтарным)
         if s == "recording":
-            self.pill.set("recording", t + both, blink=int(time.monotonic() * 2) % 2 == 0)
+            text, col, rec_on, tip = t + both, C["red"], False, "Идёт запись"
         elif s == "paused":
-            self.pill.set("paused", t + both)
+            text, col, rec_on, tip = f"Пауза · {t}{both}", C["amber_text"], True, "Продолжить запись  (Ctrl+P)"
         elif s == "saving":
-            self.pill.set("saving", "Сохранение", enabled=False, spin=int(time.monotonic() * 12) % 12 * 30)
+            text, col, rec_on, tip = "Сохранение…", C["text2"], False, "Сохраняю запись"
         else:
             n = len(g.alive()) + len([x for x in g.extras if x.ready()])  # вместе с iPhone/iPad
-            self.pill.set("idle", f"Запись ×{n}" if n > 1 else "Запись", enabled=alive and g.ready())
+            text, col, tip = (f"Запись · все {n}" if n > 1 else "Запись"), C["text2"], "Начать запись  (Ctrl+R)"
+            rec_on = alive and g.ready()
+        if self._bar_text != (text, col):
+            self._bar_text = (text, col)
+            self.time_lbl.configure(text=text, fg=col)
+        self.b_rec.set(enabled=rec_on, tip=tip, tone="rec")
         active = s in ("recording", "paused")
         self.b_pause.set("play" if s == "paused" else "pause", active,
                          "Продолжить  (Ctrl+P)" if s == "paused" else "Пауза  (Ctrl+P)")
@@ -1893,11 +2039,21 @@ class DeviceWindow(tk.Toplevel):
         self.dev_size = (w, h)
 
     def _on_video(self, data, pts, key, config):
+        arrived = time.monotonic()  # до записи в очередь — чтобы этот кадр попал под «выбросить с …»
         rec = self.recorder
         if rec:
             rec.video(data, pts, key, config)
         self.replay.video(data, pts, key, config)
         self.decoder.decode(data)
+        if rec is not None:  # когда пошли чёрные кадры (экран гаснет) — чтобы в записи остался экран, а не чернота
+            f, seq = self.decoder.latest()
+            if f is not None and seq != self._black_seq:
+                self._black_seq = seq
+                if self._frame_black(f):
+                    if self._black_t is None:
+                        self._black_t = arrived
+                else:
+                    self._black_t = None
 
     def _on_audio_config(self, aconf):
         self.aconf = aconf
@@ -1915,10 +2071,77 @@ class DeviceWindow(tk.Toplevel):
     def _on_audio_none(self, code):
         self.audio_none = code
 
+    # --- экран телефона погас и включился снова
+    def _screen_watch(self):
+        """Фоном узнаём через adb, включён ли экран телефона (дальше решает _check_screen). Во время записи —
+        раз в 0,5 с и сразу «удерживаем» запись: пока экран погашен, в видео стоит последний кадр."""
+        while not self._closing:
+            ln = self.link
+            if ln is not None and ln.started_at and self.ended is None:
+                st = ln.screen_state()
+                self._screen = st
+                rec = self.recorder
+                if rec is not None and st is not None:
+                    asleep = st != "Awake"
+                    if rec.held != asleep:
+                        if asleep and self._black_t is None:
+                            time.sleep(0.35)  # чёрные кадры могли прийти, но ещё не разобраны — дать им пройти
+                        rec.hold(asleep, since=self._black_t if asleep else None)
+                        if not asleep:
+                            ln.reset_video()  # сразу опорный кадр — запись продолжится без задержки
+            time.sleep(0.5 if self.recorder is not None else 1.5)
+
+    def _check_screen(self):
+        """У многих телефонов после того, как экран погас (блокировка, сон), захват экрана не оживает:
+        в трансляции остаётся чёрный экран, пока не переподключишь. Поэтому, как только экран снова
+        включился, перезапускаем видео на самом телефоне — без переподключения, запись не прерывается.
+        Если и после этого картинка чёрная (например, после разблокировки), пробуем ещё раз."""
+        st, prev = self._screen, self._screen_prev
+        self._screen_prev = st
+        if st is None or self.ended is not None or getattr(self, "_reconnecting", False):
+            return
+        now = time.monotonic()
+        if prev == "Awake" and st != "Awake":
+            self.link.note(f"экран телефона погас ({st})")
+            self._toast("Экран телефона погас — разблокируйте его, картинка вернётся сама")
+        elif prev not in (None, "Awake") and st == "Awake":
+            self._woke_at, self._resets, self._black_since = now, 0, None
+            self.after(600, lambda: self._reset_video("экран телефона включился"))
+            return
+        if st == "Awake" and self._woke_at and now - self._woke_at < 60 and self._resets < 4:
+            if self._is_black():
+                self._black_since = self._black_since or now
+                if now - self._black_since >= 3 and now - self._last_reset >= 4:
+                    self._black_since = None
+                    self._reset_video("после включения экрана картинка осталась чёрной")
+            else:
+                self._black_since = None
+
+    def _reset_video(self, why):
+        if self._closing or self.ended is not None or getattr(self, "_reconnecting", False):
+            return
+        self.link.note(f"перезапуск видео на телефоне: {why}")
+        self.link.reset_video()
+        self._resets += 1
+        self._last_reset = time.monotonic()
+
+    def _is_black(self):
+        f, _ = self.decoder.latest()
+        return f is not None and self._frame_black(f)
+
+    @staticmethod
+    def _frame_black(f):
+        try:
+            g = f.reformat(width=32, height=56, format="gray").to_ndarray()
+        except Exception:  # noqa
+            return False
+        return float(g.mean()) < 6 and int(g.max()) < 40
+
     def _watch_log(self):
         """Следим за логом сервера: известные проблемы показываем понятным текстом."""
         if self._closing:
             return
+        self._check_screen()
         text = self.link.new_log()
         ln = self.link
         if (self.ended is None and not self.got_frame and not self.noframe_warned and ln.started_at
@@ -2209,6 +2432,28 @@ class DeviceWindow(tk.Toplevel):
             self.after_idle(lambda: self._save_card(self._save_info))
         self.after(50, self.layout.arrange)
 
+    def place_video(self, vh, x, y):
+        """«Разложить окна»: картинка высотой vh, левый верхний угол окна — x, y. Свёрнутое окно возвращается."""
+        if not self.dev_size:
+            return
+        w, h = self.dev_size
+        vh = int(vh)
+        vw = max(MIN_W, int(round(w * vh / h)))
+        self.sized_for = self.dev_size
+        try:
+            if self.state() in ("iconic", "withdrawn"):
+                self.deiconify()
+        except tk.TclError:
+            pass
+        self.canvas.configure(width=vw, height=vh)
+        self.geometry(f"{vw}x{vh + TOP_H + BOT_H + 2}+{int(x)}+{int(y)}")
+        self.canvas.coords(self.msg_item, vw / 2, vh / 2)
+        self.shown_seq = -1 if self.shown_seq >= 0 else self.shown_seq
+        self.after_idle(self._draw_frame)
+        if self._save_info:
+            self.after_idle(lambda: self._save_card(self._save_info))
+        self.lift()
+
     def _show(self, frame):
         from PIL import ImageTk
         cw, ch = int(self.canvas.cget("width")), int(self.canvas.cget("height"))
@@ -2407,12 +2652,26 @@ class DeviceWindow(tk.Toplevel):
         self._flash()
 
         def work():
+            import clipimg
             try:
                 img.save(path)
-                self.after(0, lambda: self._toast("Скриншот сохранён — открыть папку", folder=self.shots_dir))
             except Exception as e:  # noqa
                 err = str(e)
                 self.after(0, lambda: self._toast(f"Скриншот не сохранён: {err}"))
+                return
+            data = None
+            if clipimg.supported():
+                try:
+                    data = clipimg.encode(img)
+                except Exception:  # noqa
+                    data = None
+
+            def done():  # в буфер — в главном потоке (так требует macOS)
+                copied = data is not None and clipimg.put(data)
+                key = "Cmd" if IS_MAC else "Ctrl"
+                self._toast(f"Скриншот сохранён и скопирован — вставьте {key}+V. Открыть папку" if copied
+                            else "Скриншот сохранён — открыть папку", folder=self.shots_dir)
+            self.after(0, done)
 
         threading.Thread(target=work, daemon=True).start()
 
@@ -2550,6 +2809,25 @@ class DeviceWindow(tk.Toplevel):
             self.group.discard()
         self._shutdown()
 
+    # --- показ касаний на телефоне (точки на экране — видны и в трансляции, и в записи)
+    def apply_touches(self, on):
+        """Включить/выключить показ касаний. Как было у телефона до Takeone — запоминаем и при закрытии
+        окна возвращаем (включённые вручную в настройках разработчика касания не выключаем)."""
+        ln = self.link
+
+        def work():
+            with self._touch_lock:
+                if self._touch_orig is None:
+                    self._touch_orig = ln.get_show_touches()
+                if ln.set_show_touches(on):
+                    self._touch_now = on
+        threading.Thread(target=work, daemon=True).start()
+
+    def _restore_touches(self, ln):
+        with self._touch_lock:
+            if self._touch_orig is not None and self._touch_now is not None and self._touch_now != self._touch_orig:
+                ln.set_show_touches(self._touch_orig)
+
     def _shutdown(self):
         if self._closing:
             return
@@ -2557,7 +2835,14 @@ class DeviceWindow(tk.Toplevel):
         self._native_stop()
         self.group.remove(self)
         self.layout.remove(self)
-        threading.Thread(target=self.link.stop, daemon=True).start()
+        ln = self.link
+
+        def stop_link():
+            self._restore_touches(ln)
+            ln.stop()
+        t = threading.Thread(target=stop_link, daemon=True)
+        t.start()
+        STOPPING.append(t)  # при выходе из Takeone дождаться: телефон должен вернуться как был
         if self.player:
             self.player.close()
         self.destroy()
