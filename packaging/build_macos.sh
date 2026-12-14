@@ -85,7 +85,7 @@ echo "== PyInstaller"
   --icon "$BUILD/icon.icns" --osx-bundle-identifier app.takeone \
   --distpath "$BUILD/dist" --workpath "$BUILD/work" --specpath "$BUILD" \
   --add-data "$BIN:bin" \
-  --paths "$ROOT/app" --hidden-import android_view --hidden-import ui_kit --hidden-import editor --hidden-import save_dialog --hidden-import app_icon --hidden-import airplay_rtp --hidden-import clipimg --collect-submodules av \
+  --paths "$ROOT/app" --hidden-import android_view --hidden-import ui_kit --hidden-import editor --hidden-import save_dialog --hidden-import app_icon --hidden-import airplay_rtp --hidden-import clipimg --hidden-import crashlog --collect-submodules av \
   --hidden-import mac_video --hidden-import objc --hidden-import AppKit --hidden-import Foundation \
   --hidden-import Quartz \
   "$ROOT/app/takeone.py"
@@ -97,6 +97,7 @@ plutil -replace NSCameraUsageDescription -string "Takeone показывает �
 plutil -replace NSMicrophoneUsageDescription -string "Takeone записывает звук iPhone/iPad, подключённого по USB." "$PLIST"
 # Чёткий интерфейс и видео на Retina
 plutil -replace NSHighResolutionCapable -bool true "$PLIST"
+plutil -replace NSAppSleepDisabled -bool true "$PLIST"  # без App Nap: свёрнутое окно не должно «засыпать»
 plutil -replace CFBundleShortVersionString -string "$VERSION" "$PLIST"
 plutil -replace CFBundleVersion -string "$VERSION" "$PLIST"
 # PyAV для Apple Silicon собран под macOS 14+, для Intel — под 11+

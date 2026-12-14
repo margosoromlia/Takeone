@@ -1,4 +1,5 @@
-"""Картинка в буфер обмена (скриншот — сразу вставить в Slack, YouTrack, Telegram по Cmd/Ctrl+V).
+"""Картинка и текст в буфер обмена (скриншот — сразу вставить в Slack, YouTrack, Telegram по Cmd/Ctrl+V;
+текст, скопированный на телефоне, — сразу вставить на Mac).
 
 Tk умеет класть в буфер только текст, поэтому — напрямую через систему:
 macOS — NSPasteboard (PNG и TIFF), Windows — CF_DIB и формат «PNG».
@@ -47,6 +48,33 @@ def put(data):
 
 def copy_image(img):
     return put(encode(img))
+
+
+def put_text(text):
+    """Текст — в буфер обмена Mac сразу и надёжно (через NSPasteboard). Буфер Tk на Mac отдаёт текст
+    другим программам «по запросу» и не всегда успевает — после закрытия Takeone текст и вовсе пропадает.
+    True — получилось; иначе (не Mac, ошибка) — пусть кладёт Tk."""
+    if not IS_MAC:
+        return False
+    try:
+        from AppKit import NSPasteboard, NSPasteboardTypeString
+        pb = NSPasteboard.generalPasteboard()
+        pb.clearContents()
+        return bool(pb.setString_forType_(text, NSPasteboardTypeString))
+    except Exception:  # noqa
+        return False
+
+
+def get_text():
+    """Текст из буфера обмена Mac (None — не Mac или не вышло: пусть читает Tk)."""
+    if not IS_MAC:
+        return None
+    try:
+        from AppKit import NSPasteboard, NSPasteboardTypeString
+        text = NSPasteboard.generalPasteboard().stringForType_(NSPasteboardTypeString)
+        return str(text) if text is not None else ""
+    except Exception:  # noqa
+        return None
 
 
 def _put_mac(data):

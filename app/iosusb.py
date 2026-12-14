@@ -59,6 +59,31 @@ def _helper_env():
     return env
 
 
+def no_power_throttling():
+    """Windows: не притормаживать этот процесс, когда его окно свёрнуто или он «в фоне» (EcoQoS /
+    Power Throttling на ноутбуке). Иначе за долгое время свёрнутого окна приём кадров и туннель к iPhone
+    замедляются настолько, что iPhone прекращает показ."""
+    if not IS_WIN:
+        return False
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        class _State(ctypes.Structure):
+            _fields_ = [("Version", wintypes.ULONG), ("ControlMask", wintypes.ULONG), ("StateMask", wintypes.ULONG)]
+        k32 = ctypes.windll.kernel32
+        k32.GetCurrentProcess.restype = wintypes.HANDLE
+        k32.SetProcessInformation.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD]
+        k32.SetProcessInformation.restype = wintypes.BOOL
+        for mask in (0x1 | 0x4, 0x1):  # скорость выполнения (+ точность таймеров — с Windows 11)
+            st = _State(1, mask, 0)
+            if k32.SetProcessInformation(k32.GetCurrentProcess(), 4, ctypes.byref(st), ctypes.sizeof(st)):
+                return True
+    except Exception:  # noqa
+        pass
+    return False
+
+
 def norm_udid(u):
     return (u or "").replace("-", "").upper()
 
@@ -414,6 +439,7 @@ class StreamReceiver:
             self.port, self.password, self.ts_port = port, password, ts_port
             self._ts_raw = self._ts_ext = None  # у нового сеанса — свой отсчёт меток
             self._rate_ref = None
+            self.device_silent = False
         threading.Thread(target=self._video_loop, args=(gen,), daemon=True).start()
         threading.Thread(target=self._audio_loop, args=(gen,), daemon=True).start()
 
@@ -1106,6 +1132,8 @@ class IOSUSBEngine:
         self.close_requested = False
         self.closing = threading.Event()
         self._thread = None
+        self._bad_since = None
+        self._stall_restarts = 0
         self.helper_log = os.path.join(log_dir, f"iosusb_{norm_udid(udid)[-8:]}.log")
         self.events_log = os.path.join(log_dir, f"iosusb_takeone_{norm_udid(udid)[-8:]}.log")
 
@@ -1154,7 +1182,8 @@ class IOSUSBEngine:
         if not seq:
             return self.state_text
         if rx is not None and rx.device_silent:
-            return "iPhone не отвечает…\n\nРазблокируйте его или подождите пару секунд"
+            return ("iPhone не отвечает…\n\nРазблокируйте его — Takeone переподключится сам, "
+                    "закрывать окно не нужно")
         if rx is not None and not rx.online:
             return self.state_text
         return ""
@@ -1209,6 +1238,38 @@ class IOSUSBEngine:
                 p.wait(3)
             except Exception:  # noqa
                 pass
+
+    # --- поток «умер», хотя кабель на месте (iPhone уснул/заблокировался, Windows придержала процесс)
+    STALL_FIRST = 20.0   # сек тишины до первого перезапуска (свои 1–3 попытки сервер делает раньше)
+    STALL_MAX = 120.0    # дальше — реже, но без конца: как только iPhone разблокируют, картинка вернётся сама
+
+    def _stalled(self):
+        """Пора перезапустить помощника: iPhone ничего не присылает (даже служебных пакетов — это не
+        «экран стоит», тот присылает их раз в секунду) или поток до Takeone оборвался.
+        Так же делает пользователь вручную «закрыть и открыть окно» — теперь это происходит само."""
+        rx = self.rtp
+        now = time.monotonic()
+        bad = rx.device_silent or not rx.online
+        if not bad:
+            if self._bad_since is not None:
+                self.log("поток снова идёт")
+            self._bad_since = None
+            if rx.last_frame and now - rx.last_frame < 5:
+                self._stall_restarts = 0
+            return False
+        if self._bad_since is None:
+            self._bad_since = now
+            self.log("iPhone молчит (ни кадров, ни служебных пакетов)" if rx.device_silent else "поток до Takeone не идёт")
+        limit = min(self.STALL_MAX, self.STALL_FIRST * (2 ** self._stall_restarts))
+        if now - self._bad_since < limit:
+            return False
+        self._stall_restarts += 1
+        self.log(f"нет потока {now - self._bad_since:.0f} с — переподключаюсь к iPhone "
+                 f"(попытка {self._stall_restarts})")
+        self._bad_since = None
+        self.state_text = ("Переподключаюсь к iPhone…\n\nЕсли он заблокирован — разблокируйте, "
+                           "картинка вернётся сама")
+        return True
 
     def _wait_present(self):
         """Ждать, пока iPhone снова подключат кабелем (или окно закроют)."""
@@ -1301,6 +1362,10 @@ class IOSUSBEngine:
                         break
                 else:
                     gone_since = None
+                if attached and self._stalled():
+                    self.rtp.detach()
+                    self._stop_helper(p, 6)
+                    break
                 time.sleep(0.25)
             if self.closing.is_set():
                 self.rtp.detach()

@@ -56,7 +56,7 @@ python -m PyInstaller --noconfirm --clean --windowed --name Takeone `
     --icon "$Build\icon.ico" `
     --distpath "$Build\dist" --workpath "$Build\work" --specpath $Build `
     --add-data "${Bin};bin" `
-    --paths "$Root\app" --hidden-import android_view --hidden-import ui_kit --hidden-import editor --hidden-import save_dialog --hidden-import app_icon --hidden-import airplay_rtp --hidden-import clipimg --hidden-import iosusb --collect-submodules av `
+    --paths "$Root\app" --hidden-import android_view --hidden-import ui_kit --hidden-import editor --hidden-import save_dialog --hidden-import app_icon --hidden-import airplay_rtp --hidden-import clipimg --hidden-import iosusb --hidden-import crashlog --collect-submodules av `
     "$Root\app\takeone.py"
 
 Write-Host "== Установщик"

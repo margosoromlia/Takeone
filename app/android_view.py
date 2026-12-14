@@ -24,6 +24,8 @@ import time
 import tkinter as tk
 from tkinter import messagebox
 
+import clipimg
+
 IS_WIN = os.name == "nt"
 IS_MAC = sys.platform == "darwin"
 NOWIN = 0x08000000 if IS_WIN else 0
@@ -153,6 +155,7 @@ class AndroidLink:
         self.log = os.path.join(log_dir, f"android_server_{safe}.log")  # у каждого телефона свой лог
         self.started_at = None
         self.vpackets = 0      # сколько видеопакетов пришло (для диагностики «нет картинки»)
+        self.last_video_at = None  # когда пришёл последний пакет видео (monotonic) — см. DeviceWindow._check_stall
         self.vsize = None
         self.proc = None
         self.port = None
@@ -180,7 +183,7 @@ class AndroidLink:
         self._adb("forward", f"tcp:{self.port}", f"localabstract:scrcpy_{scid:08x}")
         args = [f"scid={scid:08x}", "log_level=info", "tunnel_forward=true",
                 f"video_bit_rate={int(self.bitrate * 1_000_000)}", "video_codec=h264",
-                "control=true", "stay_awake=true", "clipboard_autosync=false",
+                "control=true", "stay_awake=true", "clipboard_autosync=true",
                 "power_off_on_close=false"]
         if self.max_size > 0:
             args.append(f"max_size={self.max_size}")
@@ -336,6 +339,7 @@ class AndroidLink:
             pending = b""
             while True:
                 hdr = recv_exact(self.video, 12)
+                self.last_video_at = time.monotonic()
                 if hdr[0] & 0x80:  # метаданные сессии: новый размер кадра
                     _, w, h = struct.unpack(">III", hdr)
                     self.vsize = (w, h)
@@ -373,7 +377,7 @@ class AndroidLink:
             pass  # звук не критичен; конец сессии ловит видеопоток
 
     def _control_drain(self):
-        """Сообщения от телефона: буфер обмена (после Cmd+C в окне), подтверждения, UHID."""
+        """Сообщения от телефона: буфер обмена (скопировали на телефоне или Cmd+C в окне), подтверждения, UHID."""
         try:
             while True:
                 kind = recv_exact(self.control, 1)[0]
@@ -1224,6 +1228,15 @@ TITLE_H = 28 if IS_MAC else 32  # заголовок окна, который р
 STOPPING = []  # потоки закрытия окон телефонов (дожидаемся при выходе из программы)
 
 
+def _journal(text):
+    """Строка в журнал падений (crash.log): кто попал в общую запись и что сохранилось."""
+    try:
+        import crashlog
+        crashlog.write(text)
+    except Exception:  # noqa
+        pass
+
+
 def _shown(w):
     """Окно для сообщения: свёрнутое окно трансляции не годится — сообщение спряталось бы за всеми окнами."""
     import save_dialog
@@ -1455,6 +1468,10 @@ class RecordGroup:
         self.state, self.elapsed, self.since = "recording", 0.0, time.monotonic()
         self.refresh()
         self.toast("Общая запись началась" if self.multi_rec else "Запись началась")
+        left = [getattr(x, "label", "?") for x in self.extras if x not in self.rec_extras]
+        _journal(f"запись началась: телефоны {[w.link.device_name for w in rec_members]}, "
+                 f"iPhone/iPad {[getattr(x, 'label', '?') for x in self.rec_extras]}"
+                 + (f", не взяли (не на связи): {left}" if left else ""))
 
     def toggle_pause(self):
         if self.state == "recording":
@@ -1568,6 +1585,7 @@ class RecordGroup:
             anchor.after(0, upd)
 
         skipped = []  # iPhone/iPad, которые не попали в видео, — с причиной
+        ext_files = []  # файлы записи iPhone/iPad (при ошибке сохранения — оставить их)
 
         def work():
             err = None
@@ -1583,12 +1601,15 @@ class RecordGroup:
                         x.ext_error = str(e)
                     if r:
                         allf.append((r[0], r[1], getattr(x, "join_offset", 0.0) or 0.0))
+                        ext_files.append(r[0])
                         x.ext_error = None  # файл есть — давняя ошибка (например, медленный старт) не важна
                     if x.ext_error:
                         skipped.append(f"{x.label}: {x.ext_error.splitlines()[0][:220]}")
                 if not allf:
                     raise RuntimeError("не получилось забрать видео с устройств" +
                                        ("".join("\n• " + t for t in skipped)))
+                _journal(f"сохраняю {dest}: телефонов {len(files)}, iPhone/iPad {len(ext_files)} из {len(extras)}, "
+                         f"{duration:.1f} с" + ("".join(f"; без: {t}" for t in skipped)))
                 if len(allf) > 1:
                     save_combined(self.ffmpeg, [f[0] for f in allf], [f[1] for f in allf], dest,
                                   duration, limit, progress, tmp, starts=[f[2] for f in allf])
@@ -1597,6 +1618,13 @@ class RecordGroup:
                 shutil.rmtree(tmp, ignore_errors=True)
             except Exception as e:  # noqa
                 err = f"{e}\n\nИсходные записи остались здесь:\n{tmp}"
+                _journal("не сохранилось: " + str(e).splitlines()[0][:300])
+                for i, p in enumerate(ext_files):  # запись iPhone — тоже в эту папку, иначе её сотрёт уборка ниже
+                    try:
+                        if os.path.exists(p) and os.path.dirname(os.path.abspath(p)) != os.path.abspath(tmp):
+                            shutil.move(p, os.path.join(tmp, f"iphone_{i + 1}{os.path.splitext(p)[1]}"))
+                    except OSError:
+                        pass
             finally:
                 drop_extras()
             anchor.after(0, lambda: finish(err))
@@ -1802,6 +1830,10 @@ class DeviceWindow(tk.Toplevel):
         self._black_t, self._black_seq = None, -1  # когда пошли чёрные кадры (для удержания записи)
         self._touch_orig = self._touch_now = None  # показ касаний: как было у телефона / как поставили мы
         self._touch_lock = threading.Lock()
+        self._probe_at = None        # когда спросили телефон «ты жив?» (см. _check_stall)
+        self._stall_hold = False     # запись «держит» последний кадр, пока переподключаемся после зависания
+        self._stall_fixes = collections.deque(maxlen=3)  # когда переподключались сами (не чаще 3 раз за 3 мин)
+        self._auto_fails = 0
         link.run(self._on_session, self._on_video, self._on_audio_config, self._on_audio, self._on_ended,
                  self._on_audio_none)
         self.after(10, self._tick)
@@ -1949,6 +1981,7 @@ class DeviceWindow(tk.Toplevel):
         else:
             self.mode_hook[1]()
             n, together, _ = self.mode_hook[0]()
+            _journal(f"окно {self.link.device_name}: «Все ×{n}» {'включили' if together else 'выключили'}")
             self._toast(f"«Запись» пишет все {n} устройства — в одно видео" if together else
                         "«Запись» в этом окне пишет только этот телефон")
         self._update_mode()
@@ -1966,6 +1999,8 @@ class DeviceWindow(tk.Toplevel):
 
     def _rec_click(self):
         if self.group.state == "idle":
+            _journal(f"окно {self.link.device_name}: нажали «Запись» (в группе телефонов {len(self.group.members)}, "
+                     f"iPhone/iPad {len(self.group.extras)})")
             self.group.start()
         else:
             self.group.toggle_pause()
@@ -2081,7 +2116,8 @@ class DeviceWindow(tk.Toplevel):
                 st = ln.screen_state()
                 self._screen = st
                 rec = self.recorder
-                if rec is not None and st is not None:
+                if rec is not None and st is not None and not self._stall_hold \
+                        and not getattr(self, "_reconnecting", False):
                     asleep = st != "Awake"
                     if rec.held != asleep:
                         if asleep and self._black_t is None:
@@ -2117,6 +2153,60 @@ class DeviceWindow(tk.Toplevel):
             else:
                 self._black_since = None
 
+    # --- трансляция зависла (долго свёрнутое окно, сон Mac, подвисший adb)
+    STALL_QUIET = 6.0   # столько секунд без единого пакета видео — спросить телефон
+    STALL_WAIT = 4.0    # столько ждать ответа (нового опорного кадра); нет ответа — переподключиться
+
+    def _check_stall(self, quiet_min=None):
+        """Телефон шлёт кадры постоянно; если их нет — либо экран телефона статичен и кодировщик молчит,
+        либо связь умерла (так бывает после долго свёрнутого окна или сна Mac: соединение висит,
+        но данных нет). Проверка: просим у телефона опорный кадр. Ответил — всё живо. Не ответил —
+        переподключаемся сами, запись не прерывается (в ней на это время остаётся последний кадр)."""
+        if (self._closing or self.ended is not None or getattr(self, "_reconnecting", False)
+                or self._auto_fails or not self.got_frame or self._screen not in (None, "Awake")):
+            self._probe_at = None
+            return
+        ln = self.link
+        if not ln.started_at:
+            return
+        now = time.monotonic()
+        last = ln.last_video_at or ln.started_at
+        if self._probe_at is not None:
+            if last > self._probe_at:  # телефон ответил — поток живой
+                self._probe_at = None
+            elif now - self._probe_at >= self.STALL_WAIT:
+                self._probe_at = None
+                self._recover_stall(now - last)
+            return
+        dead = ln.proc is not None and ln.proc.poll() is not None  # сервер на телефоне уже завершился
+        quiet = now - last
+        if dead and quiet >= 2:
+            self._recover_stall(quiet)
+        elif quiet >= (self.STALL_QUIET if quiet_min is None else quiet_min):
+            self._probe_at = now
+            ln.note(f"нет видео {quiet:.0f} с — проверяю, жив ли поток")
+            threading.Thread(target=ln.reset_video, daemon=True).start()  # send может подвиснуть на мёртвом сокете
+
+    def _recover_stall(self, quiet):
+        ln = self.link
+        ln.note(f"трансляция зависла: нет видео {quiet:.0f} с, телефон не отвечает — переподключаюсь сам")
+        now = time.monotonic()
+        while self._stall_fixes and now - self._stall_fixes[0] > 180:
+            self._stall_fixes.popleft()
+        if len(self._stall_fixes) >= 3:  # раз за разом виснет — не крутиться бесконечно, показать кнопку
+            threading.Thread(target=ln.stop, daemon=True).start()
+            self.ended = "трансляция снова и снова зависает"
+            return
+        self._stall_fixes.append(now)
+        rec = self.recorder
+        if rec is not None and not rec.held:  # в записи на время переподключения остаётся последний кадр
+            rec.hold(True, since=(ln.last_video_at or now) + 0.05)
+            self._stall_hold = True
+        self._show_disconnected("Переподключаюсь…", "Трансляция зависла — восстанавливаю сама, переподключать "
+                                "телефон не нужно.", button=False)
+        self.reconnect(note="Трансляция зависла — восстановила подключение", auto=True)
+        self.canvas.itemconfigure(self.msg_item, text="Трансляция зависла — переподключаюсь…")
+
     def _reset_video(self, why):
         if self._closing or self.ended is not None or getattr(self, "_reconnecting", False):
             return
@@ -2142,6 +2232,7 @@ class DeviceWindow(tk.Toplevel):
         if self._closing:
             return
         self._check_screen()
+        self._check_stall()
         text = self.link.new_log()
         ln = self.link
         if (self.ended is None and not self.got_frame and not self.noframe_warned and ln.started_at
@@ -2354,9 +2445,12 @@ class DeviceWindow(tk.Toplevel):
             y += h + gap
         c.tag_raise("disc")
 
-    def reconnect(self, audio=None, note=None, max_size=None, encoder=None):
+    def reconnect(self, audio=None, note=None, max_size=None, encoder=None, auto=False):
+        """auto=True — переподключаемся сами (зависла трансляция): при неудаче ещё пара попыток, потом кнопка."""
         if self._closing or getattr(self, "_reconnecting", False):
             return
+        if not auto:
+            self._auto_fails = 0
         self._reconnecting = True
         self._clear_disc()
         self.canvas.itemconfigure(self.msg_item, text="Подключение…")
@@ -2380,9 +2474,29 @@ class DeviceWindow(tk.Toplevel):
                 threading.Thread(target=new.stop, daemon=True).start()
                 return
             if err:
+                if auto and self._auto_fails < 3:
+                    self._auto_fails += 1
+                    old.note(f"переподключение не удалось ({err}) — попытка {self._auto_fails + 1} "
+                             f"через {3 * self._auto_fails} с")
+                    self._show_disconnected("Переподключаюсь…", "Телефон пока не отвечает — пробую ещё раз.",
+                                            detail=err, button=False)
+                    self.after(3000 * self._auto_fails, lambda: self.reconnect(note=note, auto=True))
+                    return
+                if auto:  # не вышло — как обычное отключение: запись сохранится/продолжится без него, кнопка
+                    self._auto_fails = 0
+                    self._stall_hold = False
+                    self.ended, self.ended_handled = f"не удалось переподключиться: {err}", False
+                    return
                 self._show_disconnected("Не удалось подключиться",
                                         "Проверьте кабель и разрешение «Отладка по USB» на телефоне.", detail=err)
                 return
+            self._auto_fails = 0
+            self._probe_at = None
+            if self._stall_hold:  # запись: дальше — с первого опорного кадра нового подключения
+                self._stall_hold = False
+                if self.recorder is not None:
+                    self.recorder.hold(False)
+            self.replay.clear()  # у нового подключения время кадров начинается заново
             self.link = new
             self.decoder = VideoDecoder()
             if self.player and not new.audio:
@@ -2583,7 +2697,10 @@ class DeviceWindow(tk.Toplevel):
             self.link.key(code)
         elif e.char and e.char.isprintable():
             # scrcpy умеет «печатать» только ASCII; кириллицу и прочее вставляем через буфер обмена
-            self.link.send(msg_text(e.char) if e.char.isascii() else msg_paste(e.char))
+            if e.char.isascii():
+                self.link.send(msg_text(e.char))
+            else:
+                self._send_paste(e.char)
 
     def save_replay(self):
         """«Последние N секунд» (группа решает: только этот телефон или все вместе)."""
@@ -2600,41 +2717,67 @@ class DeviceWindow(tk.Toplevel):
         last[what] = now
         return True
 
+    def _send_paste(self, text):
+        """Текст — в буфер телефона и в поле. Запоминаем: телефон пришлёт этот же текст обратно как
+        «скопировано» — его в буфер компьютера класть не надо (иначе русский набор затирал бы буфер Mac)."""
+        sent = getattr(self, "_clip_sent", None)
+        if sent is None:
+            sent = self._clip_sent = collections.deque(maxlen=64)
+        sent.append((time.monotonic(), text))
+        self.link.send(msg_paste(text))
+
     def paste_from_computer(self):
         """Cmd+V (Ctrl+V): текст из буфера обмена компьютера — в поле на телефоне."""
         if self.ended is not None or not self._once("paste"):
             return
-        try:
-            text = self.clipboard_get()
-        except tk.TclError:
-            text = ""
+        text = clipimg.get_text()
+        if text is None:
+            try:
+                text = self.clipboard_get()
+            except tk.TclError:
+                text = ""
         if not text:
             self._toast("В буфере обмена компьютера нет текста")
             return
-        self.link.send(msg_paste(text))
+        self._send_paste(text)
         if len(text.encode("utf-8")) > CLIPBOARD_MAX:
             self._toast("Текст длинный — вставлена только часть")
 
     def copy_to_computer(self, cut=False):
-        """Cmd+C / Cmd+X: выделенное на телефоне — в буфер обмена компьютера (ответ придёт в _got_clipboard)."""
+        """Cmd+C / Cmd+X: телефон копирует выделенное, текст придёт сам (в _got_clipboard)."""
         if self.ended is not None or not self._once("copy"):
             return
-        self._copy_wait = True
+        self._copy_wait = time.monotonic()
         self.link.send(msg_get_clipboard(cut))
+        self.after(1500, self._copy_timeout)
+
+    def _copy_timeout(self):
+        if self._copy_wait and time.monotonic() - self._copy_wait >= 1.4 and not self._closing:
+            self._copy_wait = False
+            self._toast("Не скопировалось — выделите текст на телефоне и нажмите там «Копировать»")
 
     def _got_clipboard(self, text):
-        if not getattr(self, "_copy_wait", False) or self._closing:
+        """Телефон прислал текст буфера: скопировали на телефоне (кнопкой «Копировать» в любом
+        приложении) или нажали Cmd/Ctrl+C в окне. Кладём в буфер обмена компьютера."""
+        if self._closing:
             return
+        asked = bool(getattr(self, "_copy_wait", False))
         self._copy_wait = False
         if not text:
-            self._toast("На телефоне ничего не выделено")
+            if asked:
+                self._toast("На телефоне ничего не выделено")
             return
-        try:
-            self.clipboard_clear()
-            self.clipboard_append(text)
-            self._toast("Скопировано с телефона")
-        except tk.TclError:
-            pass
+        now = time.monotonic()
+        for at, t in getattr(self, "_clip_sent", ()):  # это мы сами вставили (Cmd+V, русский набор)
+            if t == text and now - at < 5:
+                return
+        if not clipimg.put_text(text):
+            try:
+                self.clipboard_clear()
+                self.clipboard_append(text)
+            except tk.TclError:
+                return
+        self._toast(f"Скопировано с телефона — вставьте {'Cmd' if IS_MAC else 'Ctrl'}+V")
 
     # --- запись (через группу)
     def stop_rec(self, then=None):
@@ -2784,9 +2927,15 @@ class DeviceWindow(tk.Toplevel):
             pass
 
     def _on_map(self, e):
+        if e.widget is not self:
+            return
         # окно вернули из Dock — на Mac слой чёткого видео надо поставить на место заново
-        if e.widget is self and self.native is not None:
+        if self.native is not None:
             self.after(60, self._native_replace)
+        # пока окно было свёрнуто, система могла выбросить картинку — показать последний кадр заново
+        # и сразу проверить, идёт ли поток (не ждать 6 с)
+        self.shown_seq = -1
+        self.after(300, lambda: self._check_stall(quiet_min=1.5))
 
     def _native_replace(self):
         try:

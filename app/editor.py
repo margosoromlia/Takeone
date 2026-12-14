@@ -326,9 +326,11 @@ class Timeline(tk.Canvas):
     """Шкала итогового видео — как в CapCut и iMovie.
     Сверху линейка времени, под ней кадры. Белый бегунок с флажком показывает, где сейчас видео:
     тянуть за него или щёлкнуть в любом месте шкалы. Белые штрихи — разрезы, красные — места,
-    где кусок удалён. Щелчок по кадрам выделяет кусок (жёлтая рамка).
-    Колесо — прокрутка шкалы, Ctrl/Cmd + колесо — масштаб."""
+    где кусок удалён. Щелчок по кадрам выделяет кусок (жёлтая рамка); жёлтые ручки по её краям
+    двигают начало и конец куска (вместе с разрезом). Колесо — прокрутка шкалы, Ctrl/Cmd + колесо — масштаб."""
     H, PAD, RY, TY0, TY1 = 108, 12, 24, 32, 96
+    MIN_PIECE = 0.5   # ручкой кусок (и соседний) не сделать короче, с
+    HW = 12           # ширина ручки
     STEPS = (0.1, 0.2, 0.5, 1, 2, 5, 10, 15, 30, 60, 120, 300, 600, 1800)
 
     def __init__(self, parent, ed):
@@ -338,6 +340,7 @@ class Timeline(tk.Canvas):
         self._imgs = []
         self._strip_key = self._strip = None
         self.drag = False
+        self.edge = None         # тянут ручку края выделенного куска (см. _edge_press)
         self.zoom, self.v0 = 1.0, 0.0   # масштаб и левый край видимой части (итоговое время)
         self.bind("<Configure>", lambda e: self.redraw())
         self.bind("<ButtonPress-1>", self._press)
@@ -477,6 +480,19 @@ class Timeline(tk.Canvas):
             x = self.x_of(o)
             if x0 <= x <= x1:
                 self.create_line(x, self.TY0 - 3, x, self.TY1 + 3, fill=C["red"], width=3)
+        # ручки по краям выделенного куска: тянуть — менять начало и конец куска
+        if ed.selected:
+            hh = self.TY1 - self.TY0 + 8
+            mid = hh / 2
+            for side in ("l", "r"):
+                hx = self._edge_x(side)
+                if hx is None:
+                    continue
+                active = self.edge is not None and self.edge["side"] == side
+                ui.paint(self, self.HW, hh, ui.box(0, 0, self.HW, hh, 4, "#FFFFFF" if active else C["amber"])
+                         + [("line", [(4.5, mid - 8), (4.5, mid + 8)], C["amber_bg"], 1.5),
+                            ("line", [(7.5, mid - 8), (7.5, mid + 8)], C["amber_bg"], 1.5)],
+                         tag="handle", x=hx - self.HW / 2, y=self.TY0 - 4, clear=False)
         # бегунок: линия через всю шкалу и флажок сверху, за который удобно тянуть
         x = self.x_of(ed.s2o(ed.pos))
         if x0 - 2 <= x <= x1 + 2:
@@ -485,21 +501,119 @@ class Timeline(tk.Canvas):
                      + [("line", [(5.5, 6), (5.5, 14)], C["on_light"], 1.4),
                         ("line", [(10.5, 6), (10.5, 14)], C["on_light"], 1.4)],
                      tag="knob", x=x - 8, y=self.RY - 18, clear=False)
-            if self.drag:  # пока тянут — время рядом с бегунком
+            if self.edge is not None and ed.selected:  # тянут ручку — где край и сколько длится кусок
+                a, b = ed.selected
+                lab = (f"{'начало' if self.edge['side'] == 'l' else 'конец'} {fmt_t(ed.s2o(ed.pos), 2)}"
+                       f" · кусок {fmt_t(b - a, 2)}")
+                tx = x + 14 if x + 240 < x1 else x - 14
+                tid = self.create_text(tx, self.RY - 8, text=lab, anchor="w" if tx > x else "e", fill="#FFFFFF",
+                                       font=ui.font(12, "semibold"))
+                bb = self.bbox(tid)  # подложка — чтобы подпись читалась поверх делений линейки
+                if bb:
+                    self.tag_lower(self.create_rectangle(bb[0] - 6, bb[1] - 2, bb[2] + 6, bb[3] + 2,
+                                                         fill=C["elev"], outline=""), tid)
+            elif self.drag:  # пока тянут — время рядом с бегунком
                 lab = fmt_t(ed.s2o(ed.pos), 2)
                 tx = x + 12 if x + 90 < x1 else x - 12
                 self.create_text(tx, self.RY - 8, text=lab, anchor="w" if tx > x else "e", fill="#FFFFFF",
                                  font=ui.font(12, "semibold"))
 
+    # --- ручки краёв выделенного куска
+    def _edge_x(self, side):
+        """x ручки (None — кусок не выделен или край за пределами видимой части)."""
+        ed = self.ed
+        if not ed.selected:
+            return None
+        x = self.x_of(ed.s2o(ed.selected[0] if side == "l" else ed.selected[1]))
+        return x if self.PAD - 1 <= x <= self.winfo_width() - self.PAD + 1 else None
+
+    def _edge_at(self, x, y):
+        if not (self.TY0 - 4 <= y <= self.TY1 + 6):
+            return None
+        best = None
+        for side in ("l", "r"):
+            hx = self._edge_x(side)
+            if hx is not None and abs(x - hx) <= self.HW / 2 + 3 and (best is None or abs(x - hx) < best[1]):
+                best = (side, abs(x - hx))
+        return best and best[0]
+
+    def _edge_limits(self, side):
+        """Куда можно увести край: не за соседний разрез и не в удалённое (соседний кусок — не короче
+        MIN_PIECE), сам кусок — не короче MIN_PIECE. Край без разреза (начало/конец видео, место
+        удалённого куска) наружу не двигается; внутрь — появляется новый разрез."""
+        ed = self.ed
+        a, b = ed.selected
+        seg = next(((ka, kb) for ka, kb in ed.kept() if ka - 1e-6 <= a and b <= kb + 1e-6), None)
+        if seg is None:
+            return None
+        ps, m = ed.pieces(), self.MIN_PIECE
+        if side == "l":
+            split = a > seg[0] + 0.01 and any(abs(x - a) < 0.011 for x in ed.splits)
+            if split:
+                prev = max((p0 for p0, p1 in ps if p1 <= a + 1e-6 and p0 >= seg[0] - 1e-6), default=seg[0])
+                lo = min(a, prev + m)
+            else:
+                lo = a
+            return a, split, lo, max(a, b - m)
+        split = b < seg[1] - 0.01 and any(abs(x - b) < 0.011 for x in ed.splits)
+        if split:
+            nxt = min((p1 for p0, p1 in ps if p0 >= b - 1e-6 and p1 <= seg[1] + 1e-6), default=seg[1])
+            hi = max(b, nxt - m)
+        else:
+            hi = b
+        return b, split, min(b, a + m), hi
+
+    def _edge_press(self, side):
+        ed = self.ed
+        lim = self._edge_limits(side)
+        if lim is None:
+            return False
+        ed.stop_play()
+        edge, split, lo, hi = lim
+        self.edge = dict(side=side, edge=edge, split=split, lo=lo, hi=hi, sel=ed.selected,
+                         splits=list(ed.splits))
+        ed._push_undo()
+        ed.seek(edge, exact=True)
+        ed.changed()
+        return True
+
+    def _edge_move(self, x):
+        ed, g = self.ed, self.edge
+        v = min(max(ed.o2s(self.t_of(x)), g["lo"]), g["hi"])
+        fr = 1.0 / ((ed.prev.reader.fps if ed.prev else 0) or 30.0)
+        v = min(max(round(v / fr) * fr, g["lo"]), g["hi"])  # по кадрам
+        a, b = g["sel"]
+        splits = [t for t in g["splits"] if not (g["split"] and abs(t - g["edge"]) < 0.011)]
+        if g["split"] or abs(v - g["edge"]) >= 0.1:  # край без разреза: сдвинули внутрь — новый разрез
+            splits.append(v)
+        else:
+            v = g["edge"]
+        ed.splits = sorted(splits)
+        ed.selected = (v, b) if g["side"] == "l" else (a, v)
+        ed.seek(v, exact=True)  # в просмотре — ровно тот кадр, где будет разрез (запрос — только последний)
+        ed.changed()
+
+    def _edge_release(self):
+        ed, g = self.ed, self.edge
+        self.edge = None
+        if ed.splits == g["splits"] and ed.undo:  # ничего не поменяли — и отменять нечего
+            ed.undo.pop()
+        ed.seek(ed.pos, exact=True)
+        ed.changed()
+
     # --- мышь
     def _hover(self, e):
         if self.ed.dur:
-            near = abs(e.x - self.x_of(self.ed.s2o(self.ed.pos))) <= 9
+            near = (abs(e.x - self.x_of(self.ed.s2o(self.ed.pos))) <= 9
+                    or self._edge_at(e.x, e.y) is not None)
             self.configure(cursor="sb_h_double_arrow" if near else "")
 
     def _press(self, e):
         ed = self.ed
         if not ed.dur or ed.saving:
+            return
+        side = self._edge_at(e.x, e.y)
+        if side is not None and self._edge_press(side):
             return
         ed.stop_play()
         self.drag = True
@@ -511,7 +625,7 @@ class Timeline(tk.Canvas):
 
     def _motion(self, e):
         ed = self.ed
-        if not self.drag or not ed.dur:
+        if not (self.drag or self.edge) or not ed.dur:
             return
         if self.zoom > 1.0:  # у края шкалы — прокручивать
             v0, v1 = self.span()
@@ -519,11 +633,17 @@ class Timeline(tk.Canvas):
                 self.v0 -= (v1 - v0) * 0.04
             elif e.x > self.winfo_width() - self.PAD - 10:
                 self.v0 += (v1 - v0) * 0.04
+        if self.edge is not None:
+            self._edge_move(e.x)
+            return
         ed.seek(ed.o2s(self.t_of(e.x)), exact=False)
         ed.changed()
 
     def _release(self, e):
         ed = self.ed
+        if self.edge is not None:
+            self._edge_release()
+            return
         if self.drag:
             self.drag = False
             ed.seek(ed.pos, exact=True)
@@ -630,10 +750,13 @@ class EditorPanel(tk.Frame):
         # скорость: и для просмотра, и для сохранения
         sp = str(getattr(self.app, "edit_speed", "1"))
         self.speed = tk.StringVar(value=sp if sp in ("1", "1.5", "2") else "1")  # скорость — с прошлого раза
+        self.speed_lbl = ui.label(row, "Скорость", 12, C["muted"])
+        self.speed_lbl.pack(side="left", padx=(14, 0))
         self.seg_speed = ui.Segmented(row, [("1", "1×"), ("1.5", "1,5×"), ("2", "2×")], self.speed,
                                       self._speed_changed, height=28, radius=7, size=12)
         self.seg_speed.configure(width=132)
-        self.seg_speed.pack(side="left", padx=(10, 0))
+        self.seg_speed.pack(side="left", padx=(6, 0))
+        ui.Tooltip(self.seg_speed, lambda: "Скорость видео: так и смотрится, и сохраняется")
         self.b_zin = ui.IconButton(row, "plus", lambda: self.tl.set_zoom(self.tl.zoom * 2),
                                    "Крупнее шкала  (+, Cmd/Ctrl + колесо)", bg=bg)
         self.b_zin.pack(side="right")
@@ -642,6 +765,15 @@ class EditorPanel(tk.Frame):
         self.b_zout = ui.IconButton(row, "minus", lambda: self.tl.set_zoom(self.tl.zoom / 2), "Мельче шкала  (−)",
                                     bg=bg)
         self.b_zout.pack(side="right")
+        # подпись: это масштаб шкалы, а не скорость
+        self.zoom_cap = tk.Frame(row, bg=bg)
+        self.zoom_cap.pack(side="right", padx=(0, 2))
+        zi = tk.Canvas(self.zoom_cap, width=16, height=16, bg=bg, highlightthickness=0, bd=0)
+        ui.paint(zi, 16, 16, ui.icon_shapes("zoom", 0, 0, 16, C["muted"]))
+        zi.pack(side="left", padx=(0, 4))
+        ui.label(self.zoom_cap, "Масштаб шкалы", 12, C["muted"]).pack(side="left")
+        self._ctrl_row = row
+        row.bind("<Configure>", lambda e: self.after_idle(self._fit_ctrl_labels), add="+")
 
         self.card = card = ui.Card(self, pad=6, fill=C["panel"])
         self.side = None
@@ -676,6 +808,26 @@ class EditorPanel(tk.Frame):
         self.status.pack(fill="x", pady=(8, 0))
         self.status.bind("<ButtonRelease-1>", lambda e: self._open_folder())
         self.changed()
+
+    def _fit_ctrl_labels(self):
+        """Узкое окно — подписи «Скорость» и «Масштаб шкалы» прячем, кнопкам хватает места."""
+        row = self._ctrl_row
+        try:
+            need = sum(w.winfo_reqwidth() for w in row.pack_slaves()
+                       if w not in (self.speed_lbl, self.zoom_cap)) + 60
+            extra = self.speed_lbl.winfo_reqwidth() + self.zoom_cap.winfo_reqwidth() + 30
+            show = row.winfo_width() >= need + extra
+            shown = bool(self.zoom_cap.winfo_manager())
+            if show and not shown:
+                self.speed_lbl.pack(side="left", padx=(14, 0), before=self.seg_speed)
+                self.seg_speed.pack_configure(padx=(6, 0))
+                self.zoom_cap.pack(side="right", padx=(0, 2), after=self.b_zout)
+            elif not show and shown:
+                self.speed_lbl.pack_forget()
+                self.zoom_cap.pack_forget()
+                self.seg_speed.pack_configure(padx=(10, 0))
+        except tk.TclError:
+            pass
 
     def _place_parts(self, side):
         """side=True: видео слева во всю высоту, управление справа. False: видео сверху, управление под ним."""
@@ -1169,10 +1321,11 @@ class EditorPanel(tk.Frame):
             hint = override
         elif self.selected:
             d = self.selected[1] - self.selected[0]
-            hint = (f"Выделен кусок {fmt_t(d, 2)} (жёлтая рамка). «Удалить кусок» или Delete — убрать его из видео."
+            hint = (f"Выделен кусок {fmt_t(d, 2)} (жёлтая рамка). Края двигаются жёлтыми ручками. "
+                    "«Удалить кусок» или Delete — убрать его из видео."
                     if len(self.pieces()) > 1 else
-                    "Видео пока целое. Поставьте бегунок на начало лишнего и нажмите «Разрезать здесь» (S), "
-                    "потом — на конец и ещё раз.")
+                    "Видео пока целое. Тяните жёлтые ручки по краям — так отделите начало или конец. "
+                    "Или поставьте бегунок на начало лишнего и нажмите «Разрезать здесь» (S), потом — на конец.")
         elif self.splits or self.cuts:
             hint = ("Щёлкните по куску на шкале — он выделится жёлтой рамкой, Delete — удалить. "
                     "Белый штрих — разрез, красный — место удалённого куска. Cmd/Ctrl+Z — отменить.")

@@ -241,7 +241,31 @@ async def start_ts_stream(server, password):
     return srv, srv.sockets[0].getsockname()[1]
 
 
+def no_power_throttling():
+    """Windows: не притормаживать помощника в фоне (Power Throttling / EcoQoS) — у него нет окна,
+    и на ноутбуке Windows может решить, что он неважен, а туннель к iPhone от этого задыхается."""
+    if not sys.platform.startswith("win"):
+        return
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        class _State(ctypes.Structure):
+            _fields_ = [("Version", wintypes.ULONG), ("ControlMask", wintypes.ULONG), ("StateMask", wintypes.ULONG)]
+        k32 = ctypes.windll.kernel32
+        k32.GetCurrentProcess.restype = wintypes.HANDLE
+        k32.SetProcessInformation.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD]
+        k32.SetProcessInformation.restype = wintypes.BOOL
+        for mask in (0x1 | 0x4, 0x1):
+            st = _State(1, mask, 0)
+            if k32.SetProcessInformation(k32.GetCurrentProcess(), 4, ctypes.byref(st), ctypes.sizeof(st)):
+                return
+    except Exception:  # noqa
+        pass
+
+
 async def cmd_serve(udid, port, password, ltrp):
+    no_power_throttling()
     patch_audio()
     from pymobiledevice3.exceptions import ConnectionTerminatedError, DeveloperDiskImageServiceError
     from pymobiledevice3.remote.core_device.display_service import DisplayService

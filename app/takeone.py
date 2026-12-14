@@ -22,11 +22,12 @@ import time
 import tkinter as tk
 from tkinter import messagebox
 
+import crashlog
 import ui_kit as ui
 from ui_kit import C
 
 APP = "Takeone"
-VERSION = "1.9.0-beta5"
+VERSION = "1.9.0-beta13"
 IS_WIN = os.name == "nt"
 IS_MAC = sys.platform == "darwin"
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -1090,6 +1091,7 @@ class ExtDevice:
             return
         self.ext_start()
         self.state, self.elapsed, self.since = "recording", 0.0, time.monotonic()
+        crashlog.write(f"{self.label}: своя запись началась (не общая)")
 
     def toggle_pause(self):
         if self.state == "recording":
@@ -1132,9 +1134,10 @@ class ExtDevice:
             name = f"{APP}_{slug}_" + datetime.datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
             folder = save_dialog.last_dir(default_video_dir())
             ext = save_dialog.load_prefs().get(f"ext_{kind}", "mp4")
-            res, dest = save_dialog.ask(app.root, APP, save_dialog.unique_name(folder, name, ext), kind=kind,
+            res, dest = save_dialog.ask(parent or app.root, APP, save_dialog.unique_name(folder, name, ext), kind=kind,
                                         folder=folder, info=f"Длительность {ui.fmt_hms(dur)} · {self.label}")
             if res != "save":
+                crashlog.write(f"{self.label}: в окне сохранения выбрали «{res}»")
                 self.ext_cleanup()
                 self._finish(f"{self.label}: запись удалена")
                 return
@@ -1490,11 +1493,21 @@ class ExtPanel(tk.Toplevel):
             self.app.update_buttons()
 
     def _stop(self):
+        # окно сохранения — у окна iPhone, где нажали, а не у главного окна Takeone
         if self._together():
-            self.app.stop_rec()
+            self.app.stop_rec(parent=self)
         else:
-            self.x.stop(parent=self.app.root)
+            self.x.stop(parent=self)
             self.app.update_buttons()
+
+    def dialog_near(self):
+        """Где окно трансляции (его рисует хелпер или UxPlay) — у него показать окно сохранения."""
+        return window_rect(self.x.pid())
+
+    def dialog_done(self):
+        """Окно сохранения закрыли — вернуться в окно iPhone (на Mac это другая программа)."""
+        if IS_MAC and (self.embedded or not self.video):
+            activate_pid(self.x.pid())
 
     def _close(self):
         self.app.close_ext(self.x.id, parent=self)
@@ -1571,6 +1584,7 @@ class ExtPanel(tk.Toplevel):
             self.x.engine.send_state(s, en, title)
             self.x.engine.send_mode(n, together, not rec)
             for ev in self.x.engine.pop_ui():  # нажатия кнопок в окне iPhone
+                crashlog.write(f"окно {self.x.label}: нажали {ev} (вместе={self._together()})")
                 {"record": self._pill, "pause": self._pause, "stop": self._stop,
                  "together": self._mode_click}.get(ev, lambda: None)()
 
@@ -1656,6 +1670,14 @@ class App:
         self._sig = None
         self._quitting = False
         self.status = tk.StringVar(value="")
+        self._status_logged = ""
+
+        def log_status(*_):  # что происходило перед падением — видно в crash.log
+            text = self.status.get()
+            if text and text != self._status_logged:
+                self._status_logged = text
+                crashlog.write("статус: " + text)
+        self.status.trace_add("write", log_status)
 
         cfg = load_settings()
         self.platform = tk.StringVar(value="Edit" if cfg.get("platform") == "Edit" else "Phones")
@@ -2616,15 +2638,14 @@ class App:
                 c.toggle_pause()
         self.update_buttons()
 
-    def stop_rec(self):
+    def stop_rec(self, parent=None):
+        """parent — окно, где нажали «Стоп»: там и спросить. Без него — главное окно (нажали в нём;
+        окна трансляций могут быть свёрнуты)."""
         if self.platform.get() == "Edit":
             return
         for c in list(self._controllers()):
             if c.state in ("recording", "paused"):
-                if hasattr(c, "members"):
-                    c.stop(parent=self.root)  # нажали в главном окне — там и спросить (окна трансляций могут быть свёрнуты)
-                else:
-                    c.stop(parent=self.root)
+                c.stop(parent=parent or self.root)
         self.update_buttons()
 
     def _pill_click(self):
@@ -2976,10 +2997,38 @@ class App:
         self.root.destroy()
 
 
+_MAC_ACTIVITY = []  # пока Takeone открыт, macOS не «усыпляет» его (App Nap)
+
+
+def no_app_nap():
+    """macOS усыпляет приложение, чьи окна свёрнуты или закрыты другими (App Nap): таймеры и приём
+    данных замедляются, и после долго свёрнутого окна трансляция зависает. Отключаем это на всё время
+    работы Takeone. Сон самого Mac при простое не запрещаем."""
+    try:
+        import Foundation
+        info = Foundation.NSProcessInfo.processInfo()
+        opts = getattr(Foundation, "NSActivityUserInitiatedAllowingIdleSystemSleep", 0x00FFFFFF & ~(1 << 20))
+        _MAC_ACTIVITY.append(info.beginActivityWithOptions_reason_(
+            opts, "Takeone показывает и записывает экран телефона"))
+    except Exception:  # noqa
+        pass
+
+
 def main():
+    crashlog.start(LOG_DIR, VERSION)  # первым делом: если Takeone закроется сам — будет видно почему
+    if IS_WIN:  # свёрнутое надолго окно — Windows не должна притормаживать приём кадров
+        try:
+            import iosusb
+            iosusb.no_power_throttling()
+        except Exception:  # noqa
+            pass
+    if IS_MAC:
+        no_app_nap()
     root = tk.Tk()
+    crashlog.watch_tk(root)
     App(root)
     root.mainloop()
+    crashlog.clean_exit()
 
 
 if __name__ == "__main__":

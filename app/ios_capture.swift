@@ -102,6 +102,18 @@ func ensureCameraAccess() -> Bool {
     }
 }
 
+// Кнопки и переключатель «Все ×N» в окне iPhone срабатывают с первого щелчка, даже когда окно неактивно
+// (щёлкнули сюда из окна Android или из Takeone). Без этого первый щелчок только делает окно активным —
+// кажется, что переключатель не работает.
+final class FirstClickButton: NSButton {
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+}
+
+@available(macOS 10.15, *)
+final class FirstClickSwitch: NSSwitch {
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+}
+
 final class Recorder: NSObject, NSWindowDelegate,
                       AVCaptureVideoDataOutputSampleBufferDelegate, AVCaptureAudioDataOutputSampleBufferDelegate {
     let session = AVCaptureSession()
@@ -231,11 +243,11 @@ final class Recorder: NSObject, NSWindowDelegate,
         modeLabel.frame = NSRect(x: W - 10 - 40 - 8 - 80, y: 14, width: 80, height: 18)
         modeLabel.autoresizingMask = [.minXMargin]
         if #available(macOS 10.15, *) {
-            let s = NSSwitch()
+            let s = FirstClickSwitch()
             s.frame = NSRect(x: W - 10 - 40, y: 11, width: 40, height: 24)
             modeSwitch = s
         } else {
-            let c = NSButton(checkboxWithTitle: "", target: nil, action: nil)
+            let c = FirstClickButton(checkboxWithTitle: "", target: nil, action: nil)
             c.frame = NSRect(x: W - 10 - 24, y: 13, width: 24, height: 20)
             modeSwitch = c
         }
@@ -279,9 +291,9 @@ final class Recorder: NSObject, NSWindowDelegate,
     func iconButton(_ name: String, _ glyph: String, _ action: Selector, x: CGFloat, in bar: NSView) -> NSButton {
         let b: NSButton
         if let img = symbol(name, glyph) {
-            b = NSButton(image: img, target: self, action: action)
+            b = FirstClickButton(image: img, target: self, action: action)
         } else {
-            b = NSButton(title: glyph, target: self, action: action)
+            b = FirstClickButton(title: glyph, target: self, action: action)
         }
         b.bezelStyle = .rounded
         b.frame = NSRect(x: x, y: 8, width: 42, height: 30)
@@ -911,4 +923,10 @@ DispatchQueue.global().async {
     DispatchQueue.main.async { recorder.handle("quit") }
 }
 
-app.run()
+// Свёрнутое надолго окно не должно «засыпать» (App Nap): иначе после разворачивания картинка стоит.
+// Сон самого Mac при простое не запрещаем.
+let napGuard = ProcessInfo.processInfo.beginActivity(options: .userInitiatedAllowingIdleSystemSleep,
+                                                     reason: "Takeone: экран iPhone")
+withExtendedLifetime(napGuard) {
+    app.run()
+}
