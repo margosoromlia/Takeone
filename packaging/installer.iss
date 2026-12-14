@@ -56,3 +56,39 @@ function HasUxPlay: Boolean;
 begin
   Result := FileExists(ExpandConstant('{app}\_internal\bin\uxplay\uxplay.exe'));
 end;
+
+// Takeone leaves helpers running in the background: the adb server (adb.exe keeps running after
+// Takeone exits), the UxPlay receiver and the iPhone USB helper. While they run, their files cannot be
+// replaced ("DeleteFile failed; code 5. Access is denied"). Stop them before install/uninstall,
+// but only the ones started from the Takeone folder: a foreign adb (e.g. Android Studio) is left alone.
+procedure StopTakeoneHelpers();
+var
+  Dir, Params: String;
+  Code: Integer;
+begin
+  Dir := ExpandConstant('{app}');
+  if (Dir = '') or not DirExists(Dir) then
+    exit;
+  Params := '-NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "Get-Process -Name adb,uxplay,ios_usb -ErrorAction SilentlyContinue | Where-Object { $_.Path -and $_.Path.StartsWith(''' + Dir + '\'', [System.StringComparison]::OrdinalIgnoreCase) } | Stop-Process -Force -ErrorAction SilentlyContinue"';
+  Exec(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'), Params, '', SW_HIDE, ewWaitUntilTerminated, Code);
+  Sleep(700);
+end;
+
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+begin
+  StopTakeoneHelpers();
+  Result := '';
+end;
+
+procedure CurStepChanged(CurStep: TSetupStep);
+begin
+  // once more right before copying: Takeone, closed by Setup, may have restarted adb in the meantime
+  if CurStep = ssInstall then
+    StopTakeoneHelpers();
+end;
+
+procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+begin
+  if CurUninstallStep = usUninstall then
+    StopTakeoneHelpers();
+end;
