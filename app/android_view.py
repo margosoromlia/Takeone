@@ -2498,6 +2498,9 @@ class DeviceWindow(tk.Toplevel):
                     self.recorder.hold(False)
             self.replay.clear()  # у нового подключения время кадров начинается заново
             self.link = new
+            # буфер обмена с телефона — и у нового подключения (раньше после переподключения
+            # скопированное на телефоне до компьютера не доходило)
+            new.on_clipboard = lambda text: self.after(0, self._got_clipboard, text)
             self.decoder = VideoDecoder()
             if self.player and not new.audio:
                 self.player.close()
