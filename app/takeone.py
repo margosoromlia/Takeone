@@ -27,7 +27,7 @@ import ui_kit as ui
 from ui_kit import C
 
 APP = "Takeone"
-VERSION = "1.9.0-beta13"
+VERSION = "1.9.0"
 IS_WIN = os.name == "nt"
 IS_MAC = sys.platform == "darwin"
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -748,8 +748,8 @@ class AirPlayEngine:
     def connect(self):
         check_airplay_tools()
         ux = find_uxplay()
-        self.tmpdir = tempfile.mkdtemp(prefix="takeone_airplay_")
-        args = ["-n", self.name, "-nh", "-mp4", os.path.join(self.tmpdir, "session")]
+        self.tmpdir = tempfile.mkdtemp(prefix="takeone_airplay_", dir=uxplay_tmp_root())
+        args = ["-n", self.name, "-nh", "-mp4", uxplay_path(os.path.join(self.tmpdir, "session"))]
         if self.port:
             args += ["-p", str(self.port)]
         cleanup_old_uxplay()
@@ -806,6 +806,20 @@ class AirPlayEngine:
                         return True
                 except OSError:
                     pass
+        rtp = self.rtp  # картинка в окне идёт, а файла записи нет — записать в журнал, почему
+        if rtp is not None and time.monotonic() - rtp.last_frame < 3 and not getattr(self, "_no_file_noted", False):
+            first = getattr(self, "_rtp_seen", None)
+            if first is None:
+                self._rtp_seen = time.monotonic()
+            elif time.monotonic() - first > 10:
+                self._no_file_noted = True
+                try:
+                    lines = [ln for ln in tail(self.log, 20000).splitlines()
+                             if "ecording" in ln or "Mux" in ln or "rror" in ln][-5:]
+                except Exception:  # noqa
+                    lines = []
+                crashlog.write(f"iPhone по Wi-Fi: картинка есть, а файла записи нет в {self.tmpdir} — "
+                               "запись не пишется. UxPlay: " + " | ".join(lines))
         return False
 
     def start(self):
@@ -941,6 +955,45 @@ class AirPlayEngine:
 # ----------------------------------------------------------------- iPhone / iPad в общем списке
 AP_MAX = 3            # сколько приёмников «iPhone по Wi-Fi» можно открыть сразу
 AP_PORTS = {2: 7200, 3: 7300}
+
+
+def _uxplay_safe(path):
+    return path.isascii() and " " not in path
+
+
+def uxplay_path(path):
+    """Путь файла записи для UxPlay. UxPlay вставляет его в строку конвейера GStreamer без кавычек:
+    там «\\» — знак экранирования (C:\\Users\\… превращался в «C:Users…», и запись уходила неизвестно
+    куда — картинка была, а видео не сохранялось), пробел обрывает путь, а русские буквы на Windows
+    доходят в другой кодировке. Поэтому на Windows — прямые слэши и, если нужно, короткое имя (8.3)."""
+    if not IS_WIN:
+        return path
+    p = path
+    if not _uxplay_safe(p):
+        try:
+            import ctypes
+            buf = ctypes.create_unicode_buffer(1024)
+            if ctypes.windll.kernel32.GetShortPathNameW(p, buf, 1024):
+                p = buf.value
+        except Exception:  # noqa
+            pass
+    return p.replace("\\", "/")
+
+
+def uxplay_tmp_root():
+    """Где UxPlay пишет запись. Обычно — временная папка; на Windows, если её путь с пробелами или
+    русскими буквами и короткого имени нет, — C:\\ProgramData\\Takeone\\tmp."""
+    if not IS_WIN:
+        return None
+    base = tempfile.gettempdir()
+    if _uxplay_safe(uxplay_path(base)):
+        return None
+    alt = os.path.join(os.environ.get("ProgramData") or "C:\\ProgramData", "Takeone", "tmp")
+    try:
+        os.makedirs(alt, exist_ok=True)
+        return alt
+    except OSError:
+        return None
 
 
 def ap_receiver_name(base, slot):
